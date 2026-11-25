@@ -132,6 +132,13 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   an operator edits a rule's limits between a park and its retry. Fix by comparing the stored
   contract on a duplicate and returning a distinguishable outcome, not by overwriting the row.
   Found by the 2026-11-25 adversarial review of slice 0025 (ADR-0023).
+- [feature] Enforce the single-writer half of standing invariant 13 with a check. The guard
+  itself is covered by `crates/store/tests/tasks.rs`, but "no other code path writes
+  `tasks.state`" is review-only, and the path a later slice is most likely to add is a bulk
+  `UPDATE ... WHERE state = 'running'` during startup reconciliation, which is precisely the
+  shape ADR-0026 forbids. A grep-shaped check asserting that `UPDATE tasks` with a `SET state`
+  appears at exactly one site in the workspace would make it executable; a test cannot see a
+  statement nobody calls (ADR-0026).
 - [deferred] A task row does not name the observation it was dispatched from. `task_id` is
   `sha256({event_id}:{agent_id})`, which proves the link in one direction but is not
   reversible, so "which observed event produced this task" cannot be answered from the row.
