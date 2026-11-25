@@ -139,6 +139,11 @@ designed from three workflows that exist rather than from anticipation).
 - No rule language until three workflows exist as ordinary Rust (ADR-0004).
 - Single operator, but the user/worker/agent distinction is first-class from the first
   commit, because that is the part that is expensive to retrofit (ADR-0005).
+- Linux only, for now. Worker liveness is read from `/proc` as a pid, a start-time and a
+  boot id, which answers "is the owner of this task still alive" definitely where a portable
+  heartbeat answers it with a timeout guess. The build fails loudly elsewhere rather than
+  degrading to an ambiguous pid comparison, because the ambiguous answer is the one that
+  leaves work nobody is doing looking like work in progress (ADR-0024).
 
 ## This repository governs itself
 

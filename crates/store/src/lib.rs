@@ -12,10 +12,18 @@
 //! [ADR-0008]: ../../../adr/0008-event-identity-is-a-digest-of-observed-content.md
 
 use contributron_domain::actor::{Attribution, ExecutingAgent, UserId, WorkerId};
+use contributron_domain::digest;
 use contributron_domain::event::{CanonicalEncodingError, EventId, PullRequestObservation};
-use contributron_domain::pull_request::ObservedPullRequest;
+use contributron_domain::pull_request::{
+    InvalidPullRequestNumber, ObservedPullRequest, PullRequestNumber,
+};
+use contributron_domain::task::{
+    Attempt, BlankTaskField, CapabilitySet, FailureReason, InvalidTaskLimits,
+    InvalidWorkerLiveness, MalformedTaskId, RepositoryContext, Task, TaskDescription, TaskId,
+    TaskLimits, TaskSnapshot, TaskState, TaskStateKind, TaskWithoutAgent, TransitionError,
+    UnknownTaskState, WorkerLiveness, ZeroAttempt,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -103,6 +111,57 @@ pub enum StoreError {
         /// The unrecognised column value.
         value: i64,
     },
+    /// A stored task row could not be decoded into a domain value.
+    #[error("decoding a stored task: {0}")]
+    TaskDecode(#[from] StoredTaskError),
+    /// A transition was refused by the state machine (invariant 11).
+    #[error(transparent)]
+    Transition(#[from] TransitionError),
+    /// A task carried no agent id, which ADR-0023 requires of every task.
+    #[error(transparent)]
+    TaskWithoutAgent(#[from] TaskWithoutAgent),
+    /// A transition was computed against a state the store no longer holds.
+    ///
+    /// The update is a compare-and-swap on the stored state **and attempt**, so a caller
+    /// acting on a stale read is refused rather than allowed to overwrite a newer one. The M3
+    /// execution slice creates exactly this race: startup reconciliation classifies `Running`
+    /// rows while a live worker may be transitioning one of them to `Reported`.
+    ///
+    /// The attempt is part of the comparison because the state kind alone is ABA-vulnerable:
+    /// `Lost -> Queued -> Running` returns a task to a state a stale handle was holding, so
+    /// matching on the kind would let that handle overwrite the attempt that replaced it,
+    /// rewinding the counter and taking a live worker's row away from it. Found by the
+    /// 2026-11-25 adversarial review of slice 0025.
+    #[error(
+        "task {task_id} is no longer at attempt {expected_attempt} in state {expected}: the transition was computed against a stale read"
+    )]
+    StaleTaskState {
+        /// Which task.
+        task_id: String,
+        /// The state the caller believed it was in.
+        expected: &'static str,
+        /// The attempt the caller believed it was on.
+        expected_attempt: u32,
+    },
+    /// A task's identity is not present in the store.
+    #[error("no task {task_id} in this owner's scope")]
+    NoSuchTask {
+        /// Which task.
+        task_id: String,
+    },
+    /// A value could not be represented as a SQLite integer.
+    ///
+    /// Unreachable for any real clock or output limit: `i64::MAX` clock ticks at 100 Hz is
+    /// billions of years. The variant exists because the conversion returns a `Result` and
+    /// the quality bar forbids papering over one with a saturating default that would store
+    /// a different number than the caller passed.
+    #[error("{what} value {value} does not fit a SQLite integer")]
+    OutOfRange {
+        /// Which field.
+        what: &'static str,
+        /// The value that did not fit.
+        value: u64,
+    },
     /// A row read back from the store held an empty identity column where invariant 6
     /// requires a non-empty value. Surfaces the specific column so a corrupted file does
     /// not propagate silently through the newtype constructor.
@@ -166,12 +225,61 @@ const REACTIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS reactions (
     PRIMARY KEY (owner_user, reaction_id)
 );";
 
+/// Agent tasks (slice 0025, ADR-0023). One row per task, keyed `(owner_user, task_id)` as
+/// ADR-0023 fixed it, with the attempt counter as a column rather than part of the key: the
+/// identity is stable across retries and the attempt is what distinguishes them.
+///
+/// The three liveness columns are nullable because they are worker-instance facts meaningful
+/// only while the state is `Running` (ADR-0024 consequence 2). The decode refuses any other
+/// combination, so "a `Running` row names its worker and a terminal row does not" is total
+/// rather than conventional.
+const TASKS_DDL: &str = "CREATE TABLE IF NOT EXISTS tasks (
+    task_id           TEXT NOT NULL,
+    owner_user        TEXT NOT NULL,
+    worker            TEXT NOT NULL,
+    agent_id          TEXT NOT NULL,
+    attempt           INTEGER NOT NULL,
+    description       TEXT NOT NULL,
+    pr_owner          TEXT NOT NULL,
+    pr_repo           TEXT NOT NULL,
+    pr_number         INTEGER NOT NULL,
+    head_sha          TEXT NOT NULL,
+    capabilities      TEXT NOT NULL,
+    wall_clock_secs   INTEGER NOT NULL,
+    max_output_bytes  INTEGER NOT NULL,
+    state             TEXT NOT NULL,
+    failure_reason    TEXT,
+    worker_pid        INTEGER,
+    worker_start_time INTEGER,
+    worker_boot_id    TEXT,
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    PRIMARY KEY (owner_user, task_id)
+);";
+
+/// The append-only record of how a task reached its current state (slice 0025).
+///
+/// The `tasks` row carries the current state; this carries the transitions. Without it the
+/// `Lost -> Queued` retry overwrites the only evidence that the previous attempt was lost,
+/// which is the audit record the M3 roadmap bullet asks for by name. The key includes the
+/// attempt and the destination, which within one attempt are unique, so a double insert is a
+/// loud conflict rather than a duplicated line.
+const TASK_TRANSITIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS task_transitions (
+    owner_user  TEXT NOT NULL,
+    task_id     TEXT NOT NULL,
+    attempt     INTEGER NOT NULL,
+    from_state  TEXT NOT NULL,
+    to_state    TEXT NOT NULL,
+    occurred_at TEXT NOT NULL,
+    PRIMARY KEY (owner_user, task_id, attempt, to_state)
+);";
+
 /// The schema version recorded in `PRAGMA user_version`. Bumped only when the on-disk shape
 /// of a row or the identity encoding changes in a way that an older build would read as
 /// corrupt. Opening a file whose version does not match is an error, not a silent attempt
 /// at best-effort reading: ADR-0008 already notes that an encoding change invalidates every
 /// stored identity, so the correct response is to refuse and let the operator decide.
-const SCHEMA_USER_VERSION: i32 = 3;
+const SCHEMA_USER_VERSION: i32 = 4;
 
 impl EventStore {
     /// Opens a store at `path`, creating the schema if it does not exist, scoped to `owner`.
@@ -202,19 +310,38 @@ impl EventStore {
         match on_disk_version {
             0 => {
                 // Fresh file: create at the current version. The PRAGMA is kept inside the
-                // same execute_batch so a crash between the DDL and the version write cannot
-                // leave a table whose shape is ahead of its advertised version.
+                // same execute_batch as the DDL, which is not a transaction: SQLite autocommits
+                // each statement, so a crash between them can leave the tables created with
+                // the version still behind (noted by the 2026-11-25 adversarial review of slice
+                // 0025, which found the earlier comment here claiming atomicity it does not
+                // have). That is harmless because every arm is `CREATE TABLE IF NOT EXISTS`
+                // and re-entering the same arm is a no-op, so the next open finishes the job.
+                // What makes this safe is the idempotent DDL, not the batching.
                 connection.execute_batch(&format!(
                     "{EVENTS_DDL}
                      {REACTIONS_DDL}
+                     {TASKS_DDL}
+                     {TASK_TRANSITIONS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
             2 => {
-                // Slice 0019 added the `reactions` table; migration from v2 is additive and
-                // leaves `events` rows untouched (DoD scenario 5).
+                // Slice 0019 added the `reactions` table and slice 0025 the two task tables.
+                // A v2 file predates both, so it gains all three in one step; every arm here
+                // is additive and leaves existing rows untouched.
                 connection.execute_batch(&format!(
                     "{REACTIONS_DDL}
+                     {TASKS_DDL}
+                     {TASK_TRANSITIONS_DDL}
+                     PRAGMA user_version = {SCHEMA_USER_VERSION};",
+                ))?;
+            }
+            3 => {
+                // Slice 0025 added the task tables; migration from v3 is additive and leaves
+                // `events` and `reactions` rows untouched.
+                connection.execute_batch(&format!(
+                    "{TASKS_DDL}
+                     {TASK_TRANSITIONS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
@@ -508,6 +635,255 @@ impl EventStore {
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter().map(decode_reaction).collect()
     }
+
+    /// Writes one task row at the state the task currently holds (slice 0025).
+    ///
+    /// Owner scoping runs first, the same way [`write`] and [`write_reaction`] do it
+    /// (invariant 7). The task identity is derived from the observation and the agent, so a
+    /// retried dispatch of the same observation returns [`WriteOutcome::Duplicate`] and the
+    /// first row stands, which is what keeps a parked-and-retried tick from starting a second
+    /// agent on the same pull request (ADR-0023).
+    ///
+    /// [`write`]: Self::write
+    /// [`write_reaction`]: Self::write_reaction
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on an owner mismatch, a task whose attribution names no agent,
+    /// a value that does not fit a SQLite integer, a timestamp-format error, or a SQLite
+    /// error other than a primary key conflict.
+    pub fn write_task(&self, task: &Task) -> Result<WriteOutcome, StoreError> {
+        let attribution = task.attribution();
+        if attribution.user.as_str() != self.owner.as_str() {
+            return Err(StoreError::OwnerMismatch {
+                expected: self.owner.as_str().to_owned(),
+                actual: attribution.user.as_str().to_owned(),
+            });
+        }
+        // `Task::queued` and `Task::rehydrate` both refuse a `NoAgent` attribution, so this
+        // arm is unreachable through either constructor. It is checked anyway because this is
+        // the boundary that writes the column, and invariant 6 is not a claim this crate
+        // delegates.
+        let ExecutingAgent::Agent { id: agent } = &attribution.agent else {
+            return Err(StoreError::MissingAgentId);
+        };
+        let columns = state_columns(task.state())?;
+        let context = task.repository_context();
+        let limits = task.limits();
+        let capabilities = serde_json::to_string(task.capabilities())?;
+        let pr_number = fits_sqlite("pr_number", context.pull_request_number().get())?;
+        let max_output_bytes = fits_sqlite("max_output_bytes", limits.max_output_bytes())?;
+        let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
+
+        let result = self.connection.execute(
+            "INSERT INTO tasks (
+                task_id, owner_user, worker, agent_id, attempt, description,
+                pr_owner, pr_repo, pr_number, head_sha, capabilities,
+                wall_clock_secs, max_output_bytes, state, failure_reason,
+                worker_pid, worker_start_time, worker_boot_id, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+            )",
+            params![
+                task.id().as_str(),
+                attribution.user.as_str(),
+                attribution.worker.as_str(),
+                agent.as_str(),
+                i64::from(task.attempt().get()),
+                task.description().as_str(),
+                context.owner(),
+                context.repo(),
+                pr_number,
+                context.head_sha(),
+                capabilities,
+                i64::from(limits.wall_clock_secs()),
+                max_output_bytes,
+                columns.state,
+                columns.failure_reason,
+                columns.worker_pid,
+                columns.worker_start_time,
+                columns.worker_boot_id,
+                now,
+                now,
+            ],
+        );
+        match result {
+            Ok(_) => Ok(WriteOutcome::Fresh),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == SQLITE_CONSTRAINT_PRIMARYKEY =>
+            {
+                Ok(WriteOutcome::Duplicate)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Reads the task with `id`, if this owner has one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a stored row the current build cannot
+    /// decode into a domain value.
+    pub fn read_task(&self, id: &TaskId) -> Result<Option<Task>, StoreError> {
+        let maybe = self
+            .connection
+            .query_row(
+                &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE owner_user = ?1 AND task_id = ?2"),
+                params![self.owner.as_str(), id.as_str()],
+                extract_task_columns,
+            )
+            .optional()?;
+        maybe.map(decode_task).transpose()
+    }
+
+    /// Every task in this owner's scope, in identity order.
+    ///
+    /// Deterministic order, so a render over the result is the same bytes on every call and a
+    /// test can assert the full set without sorting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a row the current build cannot decode.
+    pub fn list_tasks(&self) -> Result<Vec<Task>, StoreError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE owner_user = ?1 ORDER BY task_id ASC"
+        ))?;
+        let rows = statement
+            .query_map(params![self.owner.as_str()], extract_task_columns)?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter().map(decode_task).collect()
+    }
+
+    /// Moves `task` to `to`, in the store and in memory, as one compare-and-swap.
+    ///
+    /// The legality of the pair is checked by the state machine first (invariant 11), then the
+    /// update names the state **and the attempt** it expects to find. `rows_affected == 0` is a
+    /// refusal, not a success: a transition computed against a stale read must not overwrite a
+    /// newer one, and the M3 execution slice creates exactly that race between startup
+    /// reconciliation and a live worker finishing its child. Matching the attempt as well as
+    /// the state is what closes the retry loop's ABA window, since `Lost -> Queued -> Running`
+    /// returns the task to a state an older handle may still be holding (ADR-0023 gives that
+    /// loop its only cycle, which is why the window exists at all). The `task_transitions` row is written in the same
+    /// SQLite transaction, so a crash cannot persist a state change whose evidence is missing.
+    ///
+    /// `task` is left untouched unless the store accepted the change, so an in-memory task
+    /// never claims a state the file does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Transition`] for an illegal pair, [`StoreError::StaleTaskState`]
+    /// if the stored state is not the one the task held, [`StoreError::NoSuchTask`] if no row
+    /// exists for this owner, or a SQLite error.
+    pub fn transition_task(&self, task: &mut Task, to: TaskState) -> Result<(), StoreError> {
+        let from = task.state().kind();
+        let from_attempt = task.attempt();
+        let mut moved = task.clone();
+        moved.transition(to)?;
+        let columns = state_columns(moved.state())?;
+        let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
+
+        let transaction = self.connection.unchecked_transaction()?;
+        let updated = transaction.execute(
+            "UPDATE tasks
+                SET attempt = ?1, state = ?2, failure_reason = ?3,
+                    worker_pid = ?4, worker_start_time = ?5, worker_boot_id = ?6,
+                    updated_at = ?7
+              WHERE owner_user = ?8 AND task_id = ?9 AND state = ?10 AND attempt = ?11",
+            params![
+                i64::from(moved.attempt().get()),
+                columns.state,
+                columns.failure_reason,
+                columns.worker_pid,
+                columns.worker_start_time,
+                columns.worker_boot_id,
+                now,
+                self.owner.as_str(),
+                moved.id().as_str(),
+                from.as_str(),
+                i64::from(from_attempt.get()),
+            ],
+        )?;
+        if updated == 0 {
+            // Dropping the transaction rolls it back. Which of the two reasons applies is
+            // worth distinguishing: "someone moved it" and "it was never here" call for
+            // different operator responses.
+            let exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE owner_user = ?1 AND task_id = ?2)",
+                params![self.owner.as_str(), moved.id().as_str()],
+                |row| row.get(0),
+            )?;
+            return Err(if exists {
+                StoreError::StaleTaskState {
+                    task_id: moved.id().as_str().to_owned(),
+                    expected: from.as_str(),
+                    expected_attempt: from_attempt.get(),
+                }
+            } else {
+                StoreError::NoSuchTask {
+                    task_id: moved.id().as_str().to_owned(),
+                }
+            });
+        }
+        // A primary key conflict here is unreachable while the compare-and-swap above
+        // succeeds, since within one attempt each destination state is reached at most once.
+        // It is left to surface as a SQLite error rather than mapped to a duplicate: if it
+        // ever fires, the state machine and the log disagree, which is not a no-op.
+        transaction.execute(
+            "INSERT INTO task_transitions (
+                owner_user, task_id, attempt, from_state, to_state, occurred_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                self.owner.as_str(),
+                moved.id().as_str(),
+                i64::from(moved.attempt().get()),
+                from.as_str(),
+                columns.state,
+                now,
+            ],
+        )?;
+        transaction.commit()?;
+        *task = moved;
+        Ok(())
+    }
+
+    /// The recorded transitions of one task, in the order they were applied.
+    ///
+    /// Ordered by insertion rather than by `occurred_at`, because two transitions can share a
+    /// timestamp at this resolution and the order they happened in is the fact a reader wants.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a row whose state columns the current
+    /// build cannot read.
+    pub fn task_transitions(&self, id: &TaskId) -> Result<Vec<RecordedTransition>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT attempt, from_state, to_state, occurred_at
+               FROM task_transitions
+              WHERE owner_user = ?1 AND task_id = ?2
+              ORDER BY rowid ASC",
+        )?;
+        let rows = statement
+            .query_map(params![self.owner.as_str(), id.as_str()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(attempt, from, to, occurred_at)| {
+                Ok(RecordedTransition {
+                    attempt: decode_attempt(attempt)?,
+                    from: TaskStateKind::parse(&from).map_err(StoredTaskError::from)?,
+                    to: TaskStateKind::parse(&to).map_err(StoredTaskError::from)?,
+                    occurred_at,
+                })
+            })
+            .collect()
+    }
 }
 
 /// One rule-fire the poll loop submits for persistence (slice 0019).
@@ -622,30 +998,17 @@ fn decode_reaction(columns: StoredReactionColumns) -> Result<StoredReaction, Sto
     })
 }
 
-/// Derives the reaction identity from `(event_id, agent_id)`. SHA-256 over
-/// `"{event_id}:{agent_id}"` — same hasher shape as [`EventId`] in the domain crate. The
-/// colon separator cannot appear inside an `event_id` (lowercase hex only) and the
-/// react crate's agent id literals are `rule:*` strings whose own colon is part of the
-/// identity namespace, so there is no ambiguity.
+/// Derives the reaction identity from `(event_id, agent_id)`: SHA-256 over
+/// `"{event_id}:{agent_id}"`, which is the same derivation [`contributron_domain::task::TaskId`]
+/// uses and the reason that hasher now lives in one place (slice 0025). The colon separator
+/// cannot appear inside an `event_id` (lowercase hex only) and the react crate's agent id
+/// literals are `rule:*` strings whose own colon is part of the identity namespace, so there
+/// is no ambiguity.
+///
+/// Stored rows are keyed on this value, so it must keep producing the digests it produced
+/// before the extraction. `crates/store/tests/reactions.rs` pins one.
 fn reaction_id(event_id: &EventId, agent_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(event_id.as_str().as_bytes());
-    hasher.update(b":");
-    hasher.update(agent_id.as_bytes());
-    hex(&hasher.finalize())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let (high, low) = (usize::from(byte / 16), usize::from(byte % 16));
-        out.push(DIGITS[high]);
-        out.push(DIGITS[low]);
-    }
-    out
+    digest::of_pair(event_id.as_str(), agent_id)
 }
 
 struct StoredColumns {
@@ -673,4 +1036,292 @@ fn decode_from_strings(columns: StoredColumns) -> Result<PullRequestObservation,
         agent,
     };
     Ok(PullRequestObservation::new(attribution, pull_request))
+}
+
+/// Every column `decode_task` reads, in the order [`extract_task_columns`] expects them.
+/// Named once so the two query sites cannot drift from the extractor.
+const TASK_COLUMNS: &str = "task_id, owner_user, worker, agent_id, attempt, description, \
+     pr_owner, pr_repo, pr_number, head_sha, capabilities, wall_clock_secs, \
+     max_output_bytes, state, failure_reason, worker_pid, worker_start_time, worker_boot_id";
+
+/// One recorded step of a task's lifecycle (slice 0025).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedTransition {
+    /// Which attempt the task was on after the transition was applied.
+    pub attempt: Attempt,
+    /// The state it left.
+    pub from: TaskStateKind,
+    /// The state it entered.
+    pub to: TaskStateKind,
+    /// When, as RFC 3339.
+    pub occurred_at: String,
+}
+
+/// A stored task row that no domain value can be built from.
+///
+/// Every variant is a loud refusal rather than a best-effort reading. A task row whose state
+/// cannot be decoded is a task that must not be acted on: ADR-0023's whole point is that the
+/// state decides whether a retry is correct.
+#[derive(Debug, thiserror::Error)]
+pub enum StoredTaskError {
+    /// The `task_id` column was not a well-formed identity.
+    #[error(transparent)]
+    Id(#[from] MalformedTaskId),
+    /// The `attempt` column was zero.
+    #[error(transparent)]
+    Attempt(#[from] ZeroAttempt),
+    /// The `state` column held an unknown value.
+    #[error(transparent)]
+    State(#[from] UnknownTaskState),
+    /// A column that must carry a value was blank.
+    #[error(transparent)]
+    Field(#[from] BlankTaskField),
+    /// A stored limit was zero.
+    #[error(transparent)]
+    Limits(#[from] InvalidTaskLimits),
+    /// The stored liveness columns did not identify a worker.
+    #[error(transparent)]
+    Liveness(#[from] InvalidWorkerLiveness),
+    /// The `pr_number` column was zero.
+    #[error(transparent)]
+    PrNumber(#[from] InvalidPullRequestNumber),
+    /// The row's attribution named no agent.
+    #[error(transparent)]
+    NoAgent(#[from] TaskWithoutAgent),
+    /// The combination of columns is one no task can hold: a `running` row missing its
+    /// worker, a terminal row still carrying one, a `failed` row with no reason.
+    #[error("a stored {state} row {problem}")]
+    Shape {
+        /// The row's state.
+        state: &'static str,
+        /// What was wrong with it.
+        problem: &'static str,
+    },
+}
+
+/// The state-dependent columns of a task row.
+struct StateColumns {
+    state: &'static str,
+    failure_reason: Option<String>,
+    worker_pid: Option<i64>,
+    worker_start_time: Option<i64>,
+    worker_boot_id: Option<String>,
+}
+
+/// Projects a [`TaskState`] onto its columns.
+///
+/// The liveness columns are `Some` exactly when the state is `Running` and the failure reason
+/// exactly when it is `Failed`, because both live inside their variant. That is what makes
+/// "a terminal row never carries a pid that outlived its meaning" structural rather than a
+/// clearing step someone has to remember (ADR-0024 consequence 2).
+fn state_columns(state: &TaskState) -> Result<StateColumns, StoreError> {
+    let failure_reason = match state.failure_reason() {
+        Some(reason) => Some(serde_json::to_string(reason)?),
+        None => None,
+    };
+    let (worker_pid, worker_start_time, worker_boot_id) = match state.worker() {
+        Some(worker) => (
+            Some(i64::from(worker.pid())),
+            Some(fits_sqlite("worker_start_time", worker.start_time_ticks())?),
+            Some(worker.boot_id().to_owned()),
+        ),
+        None => (None, None, None),
+    };
+    Ok(StateColumns {
+        state: state.kind().as_str(),
+        failure_reason,
+        worker_pid,
+        worker_start_time,
+        worker_boot_id,
+    })
+}
+
+/// Narrows an unsigned value to SQLite's integer, naming the field if it does not fit.
+///
+/// Saturating would store a different number than the caller passed, which for a limit means
+/// silently relaxing it.
+fn fits_sqlite(what: &'static str, value: u64) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::OutOfRange { what, value })
+}
+
+struct StoredTaskColumns {
+    task_id: String,
+    owner: String,
+    worker: String,
+    agent_id: String,
+    attempt: i64,
+    description: String,
+    pr_owner: String,
+    pr_repo: String,
+    pr_number: i64,
+    head_sha: String,
+    capabilities: String,
+    wall_clock_secs: i64,
+    max_output_bytes: i64,
+    state: String,
+    failure_reason: Option<String>,
+    worker_pid: Option<i64>,
+    worker_start_time: Option<i64>,
+    worker_boot_id: Option<String>,
+}
+
+fn extract_task_columns(row: &Row<'_>) -> rusqlite::Result<StoredTaskColumns> {
+    Ok(StoredTaskColumns {
+        task_id: row.get(0)?,
+        owner: row.get(1)?,
+        worker: row.get(2)?,
+        agent_id: row.get(3)?,
+        attempt: row.get(4)?,
+        description: row.get(5)?,
+        pr_owner: row.get(6)?,
+        pr_repo: row.get(7)?,
+        pr_number: row.get(8)?,
+        head_sha: row.get(9)?,
+        capabilities: row.get(10)?,
+        wall_clock_secs: row.get(11)?,
+        max_output_bytes: row.get(12)?,
+        state: row.get(13)?,
+        failure_reason: row.get(14)?,
+        worker_pid: row.get(15)?,
+        worker_start_time: row.get(16)?,
+        worker_boot_id: row.get(17)?,
+    })
+}
+
+fn decode_attempt(value: i64) -> Result<Attempt, StoredTaskError> {
+    let narrowed = u32::try_from(value).map_err(|_| StoredTaskError::Shape {
+        state: "task",
+        problem: "has an attempt counter outside the representable range",
+    })?;
+    Ok(Attempt::from_stored(narrowed)?)
+}
+
+fn decode_task(columns: StoredTaskColumns) -> Result<Task, StoreError> {
+    let kind = TaskStateKind::parse(&columns.state).map_err(StoredTaskError::from)?;
+    let state = decode_task_state(
+        kind,
+        columns.failure_reason,
+        columns.worker_pid,
+        columns.worker_start_time,
+        columns.worker_boot_id,
+    )?;
+    let number = u64::try_from(columns.pr_number).map_err(|_| StoredTaskError::Shape {
+        state: "task",
+        problem: "has a negative pull request number",
+    })?;
+    let wall_clock_secs =
+        u32::try_from(columns.wall_clock_secs).map_err(|_| StoredTaskError::Shape {
+            state: "task",
+            problem: "has a wall clock limit outside the representable range",
+        })?;
+    let max_output_bytes =
+        u64::try_from(columns.max_output_bytes).map_err(|_| StoredTaskError::Shape {
+            state: "task",
+            problem: "has a negative output limit",
+        })?;
+    let snapshot = TaskSnapshot {
+        id: TaskId::from_stored(columns.task_id).map_err(StoredTaskError::from)?,
+        attempt: decode_attempt(columns.attempt)?,
+        description: TaskDescription::new(columns.description).map_err(StoredTaskError::from)?,
+        repository_context: RepositoryContext::new(
+            columns.pr_owner,
+            columns.pr_repo,
+            PullRequestNumber::new(number).map_err(StoredTaskError::from)?,
+            columns.head_sha,
+        )
+        .map_err(StoredTaskError::from)?,
+        capabilities: serde_json::from_str::<CapabilitySet>(&columns.capabilities)?,
+        limits: TaskLimits::new(wall_clock_secs, max_output_bytes)
+            .map_err(StoredTaskError::from)?,
+        attribution: Attribution {
+            user: UserId::new(columns.owner)?,
+            worker: WorkerId::new(columns.worker)?,
+            agent: ExecutingAgent::Agent {
+                id: contributron_domain::actor::AgentId::new(columns.agent_id)?,
+            },
+        },
+        state,
+    };
+    Ok(Task::rehydrate(snapshot).map_err(StoredTaskError::from)?)
+}
+
+/// Rebuilds a [`TaskState`] from the state column and the four state-dependent ones.
+///
+/// Total in both directions: a `running` row must carry all three liveness columns and no
+/// failure reason, a `failed` row must carry a reason and no liveness, and the three
+/// data-free states must carry neither. Any other combination is a corrupted row, and
+/// reading it as the nearest valid state would mean acting on a task whose owner is unknown.
+fn decode_task_state(
+    kind: TaskStateKind,
+    failure_reason: Option<String>,
+    worker_pid: Option<i64>,
+    worker_start_time: Option<i64>,
+    worker_boot_id: Option<String>,
+) -> Result<TaskState, StoreError> {
+    let carries_liveness =
+        worker_pid.is_some() || worker_start_time.is_some() || worker_boot_id.is_some();
+    match kind {
+        TaskStateKind::Running => {
+            if failure_reason.is_some() {
+                return Err(StoredTaskError::Shape {
+                    state: "running",
+                    problem: "carries a failure reason",
+                }
+                .into());
+            }
+            let (Some(pid), Some(start_time), Some(boot_id)) =
+                (worker_pid, worker_start_time, worker_boot_id)
+            else {
+                return Err(StoredTaskError::Shape {
+                    state: "running",
+                    problem: "is missing one of its worker columns",
+                }
+                .into());
+            };
+            let pid = u32::try_from(pid).map_err(|_| StoredTaskError::Shape {
+                state: "running",
+                problem: "has a pid outside the representable range",
+            })?;
+            let start_time = u64::try_from(start_time).map_err(|_| StoredTaskError::Shape {
+                state: "running",
+                problem: "has a negative worker start time",
+            })?;
+            let worker =
+                WorkerLiveness::new(pid, start_time, boot_id).map_err(StoredTaskError::from)?;
+            Ok(TaskState::Running { worker })
+        }
+        TaskStateKind::Failed => {
+            if carries_liveness {
+                return Err(StoredTaskError::Shape {
+                    state: "failed",
+                    problem: "still carries its worker columns",
+                }
+                .into());
+            }
+            let Some(reason) = failure_reason else {
+                return Err(StoredTaskError::Shape {
+                    state: "failed",
+                    problem: "is missing its failure reason",
+                }
+                .into());
+            };
+            Ok(TaskState::Failed {
+                reason: serde_json::from_str::<FailureReason>(&reason)?,
+            })
+        }
+        TaskStateKind::Queued | TaskStateKind::Reported | TaskStateKind::Lost => {
+            if carries_liveness || failure_reason.is_some() {
+                return Err(StoredTaskError::Shape {
+                    state: kind.as_str(),
+                    problem: "carries columns only another state can hold",
+                }
+                .into());
+            }
+            Ok(match kind {
+                TaskStateKind::Queued => TaskState::Queued,
+                TaskStateKind::Reported => TaskState::Reported,
+                _ => TaskState::Lost,
+            })
+        }
+    }
 }

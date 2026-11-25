@@ -42,6 +42,37 @@ fn record(
     }
 }
 
+/// Written down before slice 0025 extracted the hasher, and derived independently of the
+/// implementation: the SHA-256 of `"{event_id}:rule:threads-cleared"` for the fixture
+/// observation, obtained by piping that string through `sha256sum`.
+///
+/// Stored reaction rows are keyed on this digest. Slice 0019 asserted only that the
+/// derivation was idempotent, which would have passed for any formula, so moving the hasher
+/// into `contributron_domain::digest` could have silently orphaned every existing row. This
+/// literal is what makes that move checkable.
+const PINNED_REACTION_ID: &str = "2a3f1f2e4eefc5c4d53789174925e1860ca4627fee6a31caf1d3b5279a4fe6a7";
+
+#[test]
+fn the_reaction_identity_is_the_digest_an_independent_tool_computes() {
+    let tmp = TempDir::new().expect("tmp");
+    let store = EventStore::open(&tmp.path().join("events.sqlite3"), user("owner")).expect("open");
+    let obs = observation("owner", "alice", 7, "hello");
+
+    store
+        .write_reaction(&record(
+            "owner",
+            "rule:threads-cleared",
+            ReactionRecordOutcome::Posted,
+            7,
+            obs.event_id().expect("event id"),
+        ))
+        .expect("write");
+
+    let stored = store.list_reactions().expect("list");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].reaction_id, PINNED_REACTION_ID);
+}
+
 #[test]
 fn write_then_list_round_trips_every_column() {
     let tmp = TempDir::new().expect("tmp");
@@ -200,7 +231,7 @@ fn a_reaction_with_no_agent_id_is_refused() {
 }
 
 #[test]
-fn opening_a_v2_file_migrates_to_v3_without_touching_events() {
+fn opening_a_v2_file_migrates_to_the_current_version_without_touching_events() {
     let tmp = TempDir::new().expect("tmp");
     let path = tmp.path().join("events.sqlite3");
 
@@ -224,7 +255,10 @@ fn opening_a_v2_file_migrates_to_v3_without_touching_events() {
         .expect("write v2");
     }
 
-    // Opening with the current build migrates to v3 and leaves the event row alone.
+    // Opening with the current build migrates to the current version and leaves the event
+    // row alone. The version asserted here moved from 3 to 4 when slice 0025 added the task
+    // tables; what this test is about is that the migration is additive, not which number it
+    // lands on.
     let store = EventStore::open(&path, user("owner")).expect("open migrates");
     assert!(store.list_reactions().expect("list reactions").is_empty());
 
@@ -234,7 +268,7 @@ fn opening_a_v2_file_migrates_to_v3_without_touching_events() {
             r.get(0)
         })
         .expect("version");
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     let n: i64 = c
         .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
         .expect("count");
@@ -247,13 +281,13 @@ fn opening_a_future_version_file_refuses_rather_than_best_effort_reading() {
     let path = tmp.path().join("events.sqlite3");
     {
         let c = Connection::open(&path).expect("open raw");
-        // A hypothetical v4 file: current build only knows how to migrate up to v3.
-        c.execute_batch("PRAGMA user_version = 4;").expect("v4");
+        // A hypothetical v5 file: the current build only knows how to migrate up to v4.
+        c.execute_batch("PRAGMA user_version = 5;").expect("v5");
     }
     match EventStore::open(&path, user("owner")) {
         Err(StoreError::SchemaVersionMismatch { expected, found }) => {
-            assert_eq!(expected, 3);
-            assert_eq!(found, 4);
+            assert_eq!(expected, 4);
+            assert_eq!(found, 5);
         }
         other => panic!("expected SchemaVersionMismatch, got {other:?}"),
     }

@@ -143,6 +143,8 @@ actually wired (R11), so a row cannot claim a check that runs nowhere.
 | 8 | `docs/roadmap.md` carries no open item, status column or checkbox. Open work is a ledger line. | ADR-0006 | review-only |
 | 9 | An event's identity is a digest of observed content only. Attribution is never part of it, and any further provider adapter produces the same identity for the same observed state. | ADR-0008 | `verified_by:` `crates/domain/tests/identity.rs` for the first two clauses; the cross-adapter clause is review-only until a second adapter exists |
 | 10 | No secret (token, private key, signing key) is committed to the repository or written to any file inside the working tree. Secrets are supplied by env var or by a path outside the working tree. | ADR-0013 | `verified_by:` `scripts/lint-secrets.mjs`, wired in `package.json` as `npm run lint:secrets` and run by `npm run lint`, the pre-commit hook and CI |
+| 11 | A task state transition is one of the five declared legal transitions, and an illegal one returns an error rather than being ignored. A `Failed` task is never re-dispatched automatically; only `Lost` is retriable. | ADR-0023 | `verified_by:` `crates/domain/tests/task_lifecycle.rs`, which drives all twenty-five ordered state pairs against the declared table and asserts the `Failed` dead end on its own |
+| 12 | No agent task executes outside a locked worktree created for that attempt at the task's recorded `head_sha`, and a `Running` row always names its owning worker by pid, start-time and boot id. | ADR-0024 | `pending (LEDGER)` until the first M3 execution slice ships |
 
 When an ADR's consequences create a rule that all *future* work must follow, add the row
 in the same commit as the ADR.

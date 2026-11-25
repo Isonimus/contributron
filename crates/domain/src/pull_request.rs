@@ -33,7 +33,11 @@ impl PullRequestNumber {
 }
 
 /// A pull request number outside the domain of valid numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Implements [`std::error::Error`] like every other rejection in this crate, so a caller
+/// that decodes a stored row can propagate it with `?` rather than re-wrapping it by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("pull request number must not be zero")]
 pub struct InvalidPullRequestNumber;
 
 /// The login of the account that opened a pull request.

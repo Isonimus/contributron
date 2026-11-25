@@ -51,6 +51,29 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   `@isonimus/stele`, surfaced here by CodeQL `js/incomplete-sanitization` on the first run.
   Patching the vendored copy would diverge from the toolkit, so the fix belongs upstream:
   stele PR #1, open 2026-11-23. Close this line by re-vendoring once it is released.
+- [bug] `scripts/check-immutable.mjs` fails obscurely on a bad argument instead of printing
+  usage: a non-revision reaches git and the script dies with `fatal: Not a valid object name
+  <arg>` plus an unhandled exception. Surfaced here on 2026-11-25 at `cad98e5` by the
+  installed `package.json`, which wired `npm run immutable` as
+  `node scripts/check-immutable.mjs .` and so could not run at all. The pre-commit hook calls
+  the script directly and was unaffected, which is why this went unnoticed: the check worked,
+  the manual entry point did not. The script's own no-argument defaults (`HEAD` against
+  `git write-tree`) are the correct manual invocation, so the local wiring was fixed by
+  dropping the bogus argument, verified both ways: a clean corpus exits 0, and a staged
+  rewrite of an immutable body exits 1 naming the deleted line. Both halves remain upstream in
+  `@isonimus/stele` like the `build-index` escaping bug, since the installed `package.json`
+  template still carries the bogus argument and the script should print usage rather than
+  letting git fail. Close this line by re-vendoring once released (stele:ADR-0019).
+- [bug] The two hand-maintained live docs stopped being maintained. `CHANGELOG.md` says it
+  is "kept by hand, in the same commit as the change it describes" and its newest entry is
+  slice 0007; `README.md`'s Status section stops at slice 0014 and still reads "now writes one
+  comment deterministically". Slices 0009, 0011, 0015, 0016, 0017, 0019, 0020, 0021, 0022 and
+  0025 are absent from one or both. Found on 2026-11-25 during the slice 0025 wrap-up. This is
+  the live-doc contract in CLAUDE.md section 1 failing exactly the way it fails: the entry is
+  written last and the commit lands without it. Close this line by writing the missing entries
+  in one pass, and consider whether the Status section should state the current milestone and
+  link the slices rather than narrate each one, since a narrated status is a second tracker by
+  another name (ADR-0006).
 - [audit] Confirm stele rule R11 (every scripts/*-verify.mjs wired into package.json)
   behaves correctly once package.json exists; the install predates it.
 
@@ -97,6 +120,39 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   (a suspended account, a reviewer no longer in the org) still has the same shape. Split
   the write so a single 422 is recorded against one agent id and the rest succeed. Found
   by the 2026-11-25 adversarial review of slice 0017 (finding 1) (ADR-0001).
+- [feature] Enforce standing invariant 12 (every attempt runs in a locked per-attempt
+  worktree at the recorded `head_sha`; a `Running` row names pid, start-time and boot id)
+  once the M3 execution slice ships. `pending (LEDGER)` until then (ADR-0024).
+- [feature] `EventStore::write_task` returns `WriteOutcome::Duplicate` on any primary-key hit
+  without comparing the stored contract, so re-dispatching the same `(event_id, agent_id)` with
+  a different description, capability set or limits silently keeps the first contract and
+  discards the second. First-write-wins is the deliberate semantics (`write` and
+  `write_reaction` behave the same way, and the task is already queued), but a caller cannot
+  tell "the same task" from "a different contract under the same identity", which matters once
+  an operator edits a rule's limits between a park and its retry. Fix by comparing the stored
+  contract on a duplicate and returning a distinguishable outcome, not by overwriting the row.
+  Found by the 2026-11-25 adversarial review of slice 0025 (ADR-0023).
+- [deferred] A task row does not name the observation it was dispatched from. `task_id` is
+  `sha256({event_id}:{agent_id})`, which proves the link in one direction but is not
+  reversible, so "which observed event produced this task" cannot be answered from the row.
+  ADR-0023 fixed the column set and an `event_id` column is not in it, so this is a deliberate
+  gap rather than an omission; it closes either with that column (additive, a schema bump) or
+  with a join through the `reactions` table once a rule dispatches tasks. Not urgent while
+  exactly one rule can dispatch one agent (ADR-0023).
+- [deferred] Where an agent's report is persisted, and in what normalized shape. ADR-0023
+  deliberately left the report out of the `tasks` row: the shape is the adapter's business
+  and the adapter does not exist, so guessing it now would be a decision made from zero
+  implementations (ADR-0023).
+- [feature] An operator-triggered edge from `Failed` back to `Queued`. ADR-0023 gives
+  `Failed` no outgoing transition on purpose, so a permanently failing task cannot inherit
+  `advance_or_park`'s retry-forever behaviour. That leaves the operator with no way to
+  re-run a task they have since fixed the cause of. An explicit CLI action is the shape;
+  an automatic edge would need to supersede ADR-0023 (ADR-0023).
+- [deferred] Portable worker liveness for non-Linux platforms. ADR-0024 reads
+  `/proc/<pid>/stat` and `/proc/sys/kernel/random/boot_id`, so the build fails loudly
+  elsewhere rather than degrading to an ambiguous pid comparison. The fallback shape is a
+  heartbeat column, which trades a decidable answer for a timeout guess; a port supersedes
+  ADR-0024 rather than patching around it (ADR-0024).
 - [feature] Circuit-breaker on non-transient reactor errors. `advance_or_park` was built
   for transient failures (503, rate-limit, network), so a tick that parks on a permanent
   422 or 403 re-runs the failing call every interval forever. Classify client errors and

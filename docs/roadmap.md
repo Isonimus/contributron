@@ -61,6 +61,7 @@ a statement of intent, not a decision.
 | Provider | GitHub first; one adapter only | This repo is its own test fixture from day one. GitLab is a later adapter. |
 | Provider abstraction | Extracted on the **second** adapter, not the first | An interface fitted to one real implementation beats one fitted to two guesses. |
 | Stack | Rust for the core | Long-running event daemon with concurrent polling and process supervision is squarely Rust's domain, and a stricter compiler is a better loop oracle. The compile-speed argument for TypeScript was probed and did not survive. |
+| Execution platform | Linux only, for now | Worker liveness is read from `/proc` as pid, start-time and boot id, which answers "is the owner of this task alive" definitely, where a portable heartbeat answers it with a timeout guess. The build fails loudly on other platforms rather than degrading to an ambiguous pid comparison, because the ambiguous answer strands work that nobody is doing. A portable implementation supersedes ADR-0024. |
 | Event intake | Polling before webhooks | A workstation behind NAT cannot receive webhooks. Polling is also deterministic, so it is testable against recorded fixtures. |
 | Rule authoring | No DSL until three workflows exist | A language designed before its first user is a guess. Extract it from three real workflows. |
 | Deployment | Single operator | Multi-tenancy before a working automation is plumbing that protects nothing. |
@@ -75,7 +76,8 @@ Each of these is a ledger line carrying the reason, not a gap. See [`LEDGER.md`]
 Workflow DSL and its parser, typed IR and interpreter. Visual workflow editor. Workflow
 simulator. GitLab adapter. Webhook ingestion. Team and organization model, roles, approval
 policies. PostgreSQL. Desktop shell. Distributed worker fleet and the shared agent pool.
-Container-based execution isolation. Non-Git integrations (CI, Sentry, Grafana).
+Container-based execution isolation. Portable worker liveness for non-Linux platforms.
+Non-Git integrations (CI, Sentry, Grafana).
 
 ---
 
@@ -116,27 +118,30 @@ and the rendered state matches the expected output. Fully offline and determinis
 
 Rules, without AI. The engine proves itself on actions whose correctness is checkable.
 
-- Persistent workflow instances with recorded state transitions, surviving restart.
 - Hardcoded rules in ordinary Rust. Still no DSL.
 - Non-AI actions: notify the operator, label, comment.
-- The policy engine, with capabilities declared per workflow and checked before dispatch.
 - Audit record carrying all three identities.
 
-**Done when:** a rule fires on a real event against this repo, the action is recorded with
-full attribution, and a workflow instance survives a process kill mid-execution.
+**Done when:** a rule fires on a real event against this repo and the action is recorded
+with full attribution.
 
 ### M3: Agent execution
 
 The architectural assumption under test: bounded, isolated, locally executed AI work.
 
 - Agent task contract: description, repository context, allowed capabilities, limits.
+- The policy engine, with capabilities declared in the task contract and checked before
+  dispatch (ADR-0023).
 - Claude Code CLI adapter returning a normalized result.
-- Execution in an isolated Git worktree, one branch per task.
-- Full task lifecycle, distinguishing a lost worker from a terminated process.
+- Execution in an isolated Git worktree, one branch per task attempt (ADR-0024).
+- Persistent task instances with recorded state transitions, surviving restart.
+- Full task lifecycle, distinguishing a lost worker from a terminated process (ADR-0023).
 - Read-only investigation only. The agent reports; it changes nothing.
 
 **Done when:** a review thread opens on a real pull request, an agent investigates it in an
-isolated worktree, and the report reaches the operator with no mutation of the remote.
+isolated worktree, the report reaches the operator with no mutation of the remote, and a
+task whose worker is killed mid-execution is classified as lost on restart rather than left
+looking like it is still running.
 
 ### M4: Supervised mutation
 

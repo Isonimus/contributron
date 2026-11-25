@@ -1,7 +1,6 @@
 //! Observations and their identity.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fmt;
 
 use crate::actor::Attribution;
@@ -80,26 +79,6 @@ impl PullRequestObservation {
     /// Returns [`CanonicalEncodingError`] if the observed content cannot be encoded.
     pub fn event_id(&self) -> Result<EventId, CanonicalEncodingError> {
         let canonical = serde_json::to_vec(&self.pull_request)?;
-        let digest = Sha256::digest(&canonical);
-        Ok(EventId(hex(&digest)))
+        Ok(EventId(crate::digest::of_bytes(&canonical)))
     }
-}
-
-/// Lowercase hexadecimal, written by hand rather than with `format!` per byte.
-///
-/// The idiom clippy suggests for the latter folds a `write!` whose `Result` is discarded with
-/// `let _ =`, which this repo forbids (docs/quality-bar.md, "fail loud"). A nibble table needs
-/// no error path at all.
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
-
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let (high, low) = (usize::from(byte / 16), usize::from(byte % 16));
-        out.push(DIGITS[high]);
-        out.push(DIGITS[low]);
-    }
-    out
 }
