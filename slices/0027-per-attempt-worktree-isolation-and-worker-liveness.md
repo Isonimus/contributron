@@ -312,6 +312,11 @@ out to build, and none of them covered what happens when that behaviour is inter
 The reviewer found no defect in `liveness.rs`, and said so explicitly about the parse on the
 last `)`, the boot-id-first ordering and the `NotFound` handling.
 
+Findings 1 to 4 are not local repairs: they settle how the reclaim path behaves when it is
+interrupted, scoped wrongly, or partially blocked, and a later pass could undo any of them
+without a test objecting. They are recorded as ADR-0028 with standing invariant 14, written in
+the same change as this slice.
+
 ### Deviations from the plan above
 
 1. **Scenario 14's proof is not the planned verify script.**
