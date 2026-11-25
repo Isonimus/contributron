@@ -40,7 +40,7 @@ trap 'rm -rf "$staged"' EXIT
 # absent from the tree are dropped, because `git archive` fails on a pathspec that matches
 # nothing.
 paths=''
-for candidate in adr slices LEDGER.md CLAUDE.md README.md docs .claude/commands scripts package.json; do
+for candidate in adr slices LEDGER.md CLAUDE.md README.md docs .claude/commands scripts package.json crates; do
   if git cat-file -e "$tree:$candidate" 2>/dev/null; then
     paths="$paths $candidate"
   fi
@@ -57,7 +57,7 @@ fi
 # The commit's own checkers, not the working tree's (stele:ADR-0018) — grading a commit with a
 # linter it does not contain is the same defect one turn removed. No fallback to the
 # working copy: a silent fallback is the thing this hook exists to remove.
-for checker in lint-docs.mjs build-index.mjs check-immutable.mjs lint-secrets.mjs; do
+for checker in lint-docs.mjs build-index.mjs check-immutable.mjs lint-secrets.mjs lint-task-state-writer.mjs; do
   if [ ! -f "$staged/scripts/$checker" ]; then
     echo "pre-commit: scripts/$checker is not in the commit — cannot check it against itself." >&2
     echo "            Stage the vendored checker, or run /init-method --update." >&2
@@ -81,7 +81,17 @@ node "$staged/scripts/build-index.mjs" --check "$staged"
 #    script the same way (`node scripts/lint-secrets.mjs .`).
 node "$staged/scripts/lint-secrets.mjs" "$root"
 
-# 4. Immutable documents may only grow (stele:ADR-0019). Skipped on an unborn branch, where the
+# 4. A task's state column has exactly one writer (invariant 13, ADR-0026). This runs against
+#    the EXTRACTED tree, not the working tree, which is why `crates` joined the path list
+#    above: a second writer that is staged but already fixed in the working copy would
+#    otherwise green a commit that contains it, which is the defect stele:ADR-0018 exists to
+#    close. The script walks the directory when it is handed one that is not a git repository.
+#    Measured cost of extracting `crates` on 2026-11-25: 85 tracked files at the ~1.1ms per
+#    file stele:ADR-0018 measured, so roughly 90ms, which keeps the hook well inside the
+#    budget that ADR set (an 11s hook is one people delete).
+node "$staged/scripts/lint-task-state-writer.mjs" "$staged"
+
+# 5. Immutable documents may only grow (stele:ADR-0019). Skipped on an unborn branch, where the
 #    first commit has nothing to have edited.
 if git rev-parse --verify --quiet HEAD >/dev/null; then
   node "$staged/scripts/check-immutable.mjs" HEAD "$tree"

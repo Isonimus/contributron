@@ -1,0 +1,24 @@
+[package]
+name = "contributron-worker"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# The only crate that shells out to `git` and reads `/proc`, which is why it is a crate: the
+# Linux constraint ADR-0024 records stops here rather than spreading to every consumer of
+# the reactor.
+[dependencies]
+contributron-domain = { workspace = true }
+contributron-store = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

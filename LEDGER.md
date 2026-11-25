@@ -120,9 +120,12 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   (a suspended account, a reviewer no longer in the org) still has the same shape. Split
   the write so a single 422 is recorded against one agent id and the rest succeed. Found
   by the 2026-11-25 adversarial review of slice 0017 (finding 1) (ADR-0001).
-- [feature] Enforce standing invariant 12 (every attempt runs in a locked per-attempt
-  worktree at the recorded `head_sha`; a `Running` row names pid, start-time and boot id)
-  once the M3 execution slice ships. `pending (LEDGER)` until then (ADR-0024).
+- [feature] Enforce the execution half of standing invariant 12: that no agent task runs
+  outside its claimed worktree. Slice 0027 shipped the claim itself and the liveness
+  classification, both now `verified_by:` tests, but nothing executes yet, so "executes
+  outside" has nothing to assert against. The check lands with the slice that spawns the
+  child, and the shape is that the spawn's working directory is the claimed path and the
+  child inherits no path outside it (ADR-0024).
 - [feature] `EventStore::write_task` returns `WriteOutcome::Duplicate` on any primary-key hit
   without comparing the stored contract, so re-dispatching the same `(event_id, agent_id)` with
   a different description, capability set or limits silently keeps the first contract and
@@ -132,13 +135,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   an operator edits a rule's limits between a park and its retry. Fix by comparing the stored
   contract on a duplicate and returning a distinguishable outcome, not by overwriting the row.
   Found by the 2026-11-25 adversarial review of slice 0025 (ADR-0023).
-- [feature] Enforce the single-writer half of standing invariant 13 with a check. The guard
-  itself is covered by `crates/store/tests/tasks.rs`, but "no other code path writes
-  `tasks.state`" is review-only, and the path a later slice is most likely to add is a bulk
-  `UPDATE ... WHERE state = 'running'` during startup reconciliation, which is precisely the
-  shape ADR-0026 forbids. A grep-shaped check asserting that `UPDATE tasks` with a `SET state`
-  appears at exactly one site in the workspace would make it executable; a test cannot see a
-  statement nobody calls (ADR-0026).
 - [deferred] A task row does not name the observation it was dispatched from. `task_id` is
   `sha256({event_id}:{agent_id})`, which proves the link in one direction but is not
   reversible, so "which observed event produced this task" cannot be answered from the row.

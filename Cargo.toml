@@ -11,6 +11,7 @@ members = [
   "crates/poll",
   "crates/react",
   "crates/store",
+  "crates/worker",
 ]
 resolver = "3"
 
@@ -73,6 +74,9 @@ contributron-github = { path = "crates/github" }
 contributron-poll = { path = "crates/poll" }
 contributron-react = { path = "crates/react" }
 contributron-store = { path = "crates/store" }
+# contributron-worker is a workspace member but not yet a workspace dependency: nothing
+# consumes it until a dispatcher does, and `unused_crate_dependencies` is warned on rather
+# than tolerated here. The entry returns with its first consumer.
 
 # The quality bar is enforced by the compiler where it can be, rather than by review.
 # docs/quality-bar.md states the rules these implement; CLAUDE.md invariant 3 is the one
