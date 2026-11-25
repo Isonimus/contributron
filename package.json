@@ -11,8 +11,9 @@
     "lint:docs": "node scripts/lint-docs.mjs .",
     "lint:secrets": "node scripts/lint-secrets.mjs .",
     "index": "node scripts/build-index.mjs .",
-    "immutable": "node scripts/check-immutable.mjs .",
+    "immutable": "node scripts/check-immutable.mjs",
     "probe:stack-cycle": "node scripts/stack-cycle-probe.mjs",
-    "probe:index-escaping": "node scripts/index-escaping-probe.mjs"
+    "probe:index-escaping": "node scripts/index-escaping-probe.mjs",
+    "probe:worktree-lifecycle": "node scripts/worktree-lifecycle-probe.mjs"
   }
 }
