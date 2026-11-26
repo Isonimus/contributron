@@ -2,6 +2,7 @@
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::{Parser, Subcommand};
+use contributron_cli::investigate::{self, InvestigateArgs};
 use contributron_cli::token::Source as TokenSource;
 use contributron_cli::{render_state, token};
 use contributron_domain::actor::{UserId, WorkerId};
@@ -20,6 +21,7 @@ use contributron_react::{
 };
 use contributron_store::EventStore;
 use std::env::VarError;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,6 +111,45 @@ enum Command {
         #[arg(long = "reviewer")]
         reviewers: Vec<String>,
     },
+    /// Dispatch one agent task in a per-attempt worktree, under limits.
+    ///
+    /// Reconciles any lost worker's leftovers for the named repository on startup (ADR-0024,
+    /// ADR-0028), then queues a task against the latest observation of the given pull
+    /// request and runs the given program inside the claim. The program must be an
+    /// absolute path (invariant 12), and the child inherits no environment from the parent.
+    Investigate {
+        /// Path to the SQLite store.
+        #[arg(long)]
+        store: PathBuf,
+        /// Local path to the git repository whose worktrees back this dispatch.
+        #[arg(long = "repo-path")]
+        repo_path: PathBuf,
+        /// The target pull request, as `owner/name#number`.
+        #[arg(long = "target", value_parser = parse_target)]
+        target: PullRequestLocator,
+        /// The head SHA the task runs against. Required until an observation carries one.
+        #[arg(long = "head-sha")]
+        head_sha: String,
+        /// The agent that executes the task.
+        #[arg(long)]
+        agent: String,
+        /// What the agent is asked to do, in one line.
+        #[arg(long)]
+        description: String,
+        /// Wall-clock bound for the child, in seconds.
+        #[arg(long = "wall-clock-secs", default_value_t = 300)]
+        wall_clock_secs: u32,
+        /// Output cap, in bytes.
+        #[arg(long = "max-output-bytes", default_value_t = 65_536)]
+        max_output_bytes: u64,
+        /// Where per-attempt worktrees live. Defaults to a `worktrees` directory next to
+        /// the store file.
+        #[arg(long = "worktree-root")]
+        worktree_root: Option<PathBuf>,
+        /// The absolute program path to spawn, then its arguments.
+        #[arg(last = true, required = true)]
+        program_and_args: Vec<OsString>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -130,7 +171,71 @@ fn main() -> Result<()> {
             token_path,
             reviewers,
         } => run_watch(targets, interval_secs, &store, token_path, reviewers),
+        Command::Investigate {
+            store,
+            repo_path,
+            target,
+            head_sha,
+            agent,
+            description,
+            wall_clock_secs,
+            max_output_bytes,
+            worktree_root,
+            program_and_args,
+        } => run_investigate(
+            store,
+            repo_path,
+            target,
+            head_sha,
+            agent,
+            description,
+            wall_clock_secs,
+            max_output_bytes,
+            worktree_root,
+            program_and_args,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_investigate(
+    store_path: PathBuf,
+    repo_path: PathBuf,
+    target: PullRequestLocator,
+    head_sha: String,
+    agent: String,
+    description: String,
+    wall_clock_secs: u32,
+    max_output_bytes: u64,
+    worktree_root: Option<PathBuf>,
+    program_and_args: Vec<OsString>,
+) -> Result<()> {
+    let mut iter = program_and_args.into_iter();
+    let program = iter
+        .next()
+        .ok_or_else(|| anyhow!("investigate needs a program after `--`, got none"))?;
+    let program = PathBuf::from(program);
+    let args: Vec<OsString> = iter.collect();
+
+    let configured = InvestigateArgs {
+        store_path,
+        repo_path,
+        owner: target.owner,
+        repo: target.repo,
+        pull_request: target.number,
+        head_sha,
+        agent,
+        description,
+        wall_clock_secs,
+        max_output_bytes,
+        worktree_root,
+        program,
+        args,
+        local_user: LOCAL_USER.to_owned(),
+        worker_id: CLI_WORKER.to_owned(),
+    };
+    let mut out = std::io::stdout().lock();
+    investigate::run(&configured, &mut out).map(|_| ())
 }
 
 fn record_to_store(capture: &Path, store_path: &Path) -> Result<()> {

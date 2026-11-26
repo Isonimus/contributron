@@ -59,6 +59,12 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 # the API surface is narrower and the crate has no default global-state dependency.
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
 tempfile = "3"
+# The one syscall-wrapping dependency the worker crate needs: SIGKILL to the entire
+# process group of a dispatched child. ADR-0024 accepts Linux and `/proc`; the equivalent
+# facility here is sending `-pgid` to kill. `unsafe_code` is forbidden in this workspace, so
+# a direct libc call is not an option; nix provides a safe wrapper. Only the `signal`
+# feature is enabled.
+nix = { version = "0.30", default-features = false, features = ["signal"] }
 tokio = { version = "1", features = [
   "macros",
   "rt-multi-thread",
@@ -74,9 +80,7 @@ contributron-github = { path = "crates/github" }
 contributron-poll = { path = "crates/poll" }
 contributron-react = { path = "crates/react" }
 contributron-store = { path = "crates/store" }
-# contributron-worker is a workspace member but not yet a workspace dependency: nothing
-# consumes it until a dispatcher does, and `unused_crate_dependencies` is warned on rather
-# than tolerated here. The entry returns with its first consumer.
+contributron-worker = { path = "crates/worker" }
 
 # The quality bar is enforced by the compiler where it can be, rather than by review.
 # docs/quality-bar.md states the rules these implement; CLAUDE.md invariant 3 is the one

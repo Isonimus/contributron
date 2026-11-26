@@ -16,10 +16,16 @@ contributron-github = { workspace = true }
 contributron-poll = { workspace = true }
 contributron-react = { workspace = true }
 contributron-store = { workspace = true }
+contributron-worker = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Tests use `tokio::test(start_paused = true)`, which is gated behind `test-util`.
+# Running `cargo test -p contributron-cli` in isolation would otherwise fail, because
+# feature unification across the workspace only kicks in on a full workspace build (the
+# same shape react/poll handle the same way).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

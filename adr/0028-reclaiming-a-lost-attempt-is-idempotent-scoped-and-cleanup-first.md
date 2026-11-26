@@ -158,3 +158,11 @@ pass per repository composes into that later without changing this decision.
 means something is badly wrong.** Rejected on the measured consequence: it discards the
 completed reclaims and skips the prune, so one unreadable record makes the pass do less than
 no pass at all. A total pass with an undecidable task reported is strictly more information.
+
+## Amendment - 2026-11-26: the cleanup-first order applies to the forward path too
+
+Slice 0029's dispatch path compensates for a `run_child` failure after the `Running` write (program not executable, read error) by releasing the worktree and then writing a terminal `Failed { SpawnFailed }` row, in the same order this ADR recorded for reclaim. Found by the 2026-11-26 adversarial review as the second of three important findings: without the compensation, the row stayed `Running` with THIS live worker named on it and reconciliation would classify the owner `Live` forever.
+
+The reasoning is the same as decision 2 of this ADR, applied to a different trigger. A death between the release and the terminal state leaves the row `Running` with a dead owner, which the next reconciliation pass reclaims and clears again, idempotently. The reverse order leaves a terminal row with a locked worktree that reconciliation never revisits, because it reads only `Running` rows. The argument this ADR made for the reclaim path transfers verbatim: what differs is which code path hits it, not what the right order is.
+
+What this amendment adds is a scope clarification, not a new rule: "cleanup before the state change" is the invariant, and it binds any code that moves a row out of `Running`, whether that is a reclaim pass or a live worker's own compensation. Standing invariant 14's wording already reads as that general rule.

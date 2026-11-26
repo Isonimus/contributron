@@ -530,6 +530,17 @@ pub enum FailureReason {
         /// Which limit.
         limit: BreachedLimit,
     },
+    /// The child could not be spawned, or stdout could not be read. The attempt never
+    /// observed the child's own outcome, so it is `Failed` rather than retried: a
+    /// spawn failure for an absolute program path is deterministic and reruns would
+    /// loop forever. Found by the 2026-11-26 adversarial review of slice 0029, which
+    /// reproduced a leaked `Running` row with a live-worker record no reconciliation
+    /// pass would ever reclaim.
+    SpawnFailed {
+        /// A human-readable description of the underlying io failure. Opaque to the
+        /// engine; the operator reads it.
+        message: String,
+    },
 }
 
 /// Which declared limit an attempt breached.

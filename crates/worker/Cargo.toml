@@ -15,6 +15,10 @@ authors.workspace = true
 contributron-domain = { workspace = true }
 contributron-store = { workspace = true }
 thiserror = { workspace = true }
+# For SIGKILL to the dispatched child's process group (slice 0029). Enabling this at the
+# workspace level would widen the compile surface of every other crate; it is scoped to the
+# one crate that supervises processes.
+nix = { workspace = true }
 
 [dev-dependencies]
 rusqlite = { workspace = true }
