@@ -182,6 +182,15 @@ pub fn reconcile(
                 // later pass would revisit, because only `Running` rows are read here.
                 // `release` is idempotent, so repeating it after a crash costs nothing.
                 let cleanup = worktrees.release(&task_id, attempt);
+                // Test-only crash point: the statement-order harness in
+                // `crates/worker/tests/reconcile_statement_order.rs` sets this env var and a
+                // marker path, then watches the process signal ready and abort between the
+                // two statements. The test asserts the row is still `Running` and the
+                // worktree cleared, which holds for this order and fails if someone reverses
+                // the two statements, because the abort then lands after `transition_task`
+                // has already written `Lost`. In production the env var is unset and this is
+                // one cold lookup per reclaim.
+                crash_point_after_release_before_transition();
                 store.transition_task(&mut task, TaskState::Lost)?;
                 if let Err(error) = cleanup {
                     cleanup_failures.push(CleanupFailure {
@@ -217,6 +226,30 @@ pub fn reconcile(
         cleanup_failures,
         prune_failure,
     })
+}
+
+/// Test hook that aborts the process between the two statements of the reclaim path, so the
+/// statement-order harness can reach the exact state ADR-0028 declares load-bearing. The env
+/// var carries the path of a marker file the harness waits on: the file is written first so
+/// the parent knows the child reached this point before the abort, which keeps the test from
+/// racing the child's start. In production the env var is unset and the function returns at
+/// the first check.
+///
+/// This is the only test hook in this crate's production code, by design: ADR-0028's
+/// statement-order clause cannot be proven by a test that calls `reconcile` normally, because
+/// a reversed order leaves the right state by any observable in-process signal. Only a crash
+/// between the two statements discriminates the two orders, and a real crash needs a point
+/// the surrounding test can place.
+fn crash_point_after_release_before_transition() {
+    let Some(marker) = std::env::var_os("CONTRIBUTRON_TEST_RECONCILE_CRASH_MARKER") else {
+        return;
+    };
+    // Best-effort: the parent uses the file's presence as the signal. If the write fails the
+    // parent will time out and the test reports that rather than hanging indefinitely.
+    match std::fs::write(&marker, b"after-release") {
+        Ok(()) | Err(_) => {}
+    }
+    std::process::abort();
 }
 
 fn running_tasks(store: &EventStore) -> Result<Vec<Task>, ReconcileError> {

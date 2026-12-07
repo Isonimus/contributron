@@ -120,16 +120,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   an operator and nothing sweeps the worktree root for claims whose task is terminal. Close
   this either with that sweep or with the operator-facing report, when a command runs the pass
   (ADR-0028).
-- [audit] The statement order in `reconcile` (clear the worktree, then write the state) has no
-  test that fails if it is reversed, which was checked on 2026-11-25 by reversing the two
-  statements and watching all 21 worker tests pass. The order is what keeps a process death
-  between them on the recoverable side: the row stays `Running` with a dead owner and the next
-  pass starts over, where the reverse leaves a `Lost` row with a locked worktree nothing
-  revisits. Discriminating them needs the process killed between two statements, so the
-  shape is a test harness that runs the pass in a child and SIGKILLs it at a chosen point.
-  Until then the order rests on a code comment and ADR-0028, which is the weakest enforcement
-  this repo accepts and is why standing invariant 14 declares that clause `pending (LEDGER)`
-  rather than `verified_by:` (ADR-0028).
 - [feature] Enforce the execution half of standing invariant 12: that no agent task runs
   outside its claimed worktree. Slice 0027 shipped the claim itself and the liveness
   classification, both now `verified_by:` tests, but nothing executes yet, so "executes
