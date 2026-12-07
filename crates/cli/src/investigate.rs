@@ -155,6 +155,16 @@ pub fn run<W: Write>(args: &InvestigateArgs, out: &mut W) -> Result<RunReport> {
     let write = store
         .write_task(&task)
         .context("writing the queued task row")?;
+    if matches!(
+        write,
+        contributron_store::TaskWriteOutcome::ContractMismatch
+    ) {
+        anyhow::bail!(
+            "a task row for this event and agent is already stored under a different contract \
+             (description, capabilities or limits). First-write-wins keeps the stored row; \
+             re-run with matching values, or wait for the earlier attempt to terminate"
+        );
+    }
 
     let dispatched = dispatch(
         &store,
@@ -170,7 +180,7 @@ pub fn run<W: Write>(args: &InvestigateArgs, out: &mut W) -> Result<RunReport> {
 
     Ok(RunReport {
         reconciliation: report.is_clean(),
-        task_was_fresh: matches!(write, contributron_store::WriteOutcome::Fresh),
+        task_was_fresh: matches!(write, contributron_store::TaskWriteOutcome::Fresh),
         terminal_state: dispatched.terminal_state,
     })
 }

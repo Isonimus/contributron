@@ -18,7 +18,7 @@ use contributron_domain::task::{
     BreachedLimit, Capability, CapabilitySet, FailureReason, RepositoryContext, Task,
     TaskDescription, TaskLimits, TaskState, TaskStateKind, WorkerLiveness,
 };
-use contributron_store::{EventStore, StoreError, WriteOutcome};
+use contributron_store::{EventStore, StoreError, TaskWriteOutcome};
 use rusqlite::Connection;
 use std::path::Path;
 use tempfile::TempDir;
@@ -71,7 +71,7 @@ fn write_then_read_round_trips_every_field() {
 
     assert_eq!(
         store.write_task(&written).expect("write"),
-        WriteOutcome::Fresh
+        TaskWriteOutcome::Fresh
     );
     let read = store
         .read_task(written.id())
@@ -101,15 +101,154 @@ fn rewriting_the_same_task_is_a_duplicate_not_a_second_row() {
 
     assert_eq!(
         store.write_task(&first).expect("write"),
-        WriteOutcome::Fresh
+        TaskWriteOutcome::Fresh
     );
     assert_eq!(
         store
             .write_task(&task("owner", "agent:investigator"))
             .expect("rewrite"),
-        WriteOutcome::Duplicate
+        TaskWriteOutcome::Duplicate
     );
     assert_eq!(store.list_tasks().expect("list").len(), 1);
+}
+
+#[test]
+fn rewriting_the_same_identity_with_a_different_contract_is_a_mismatch_not_a_rewrite() {
+    // The 2026-11-25 adversarial review of slice 0025: `write_task` returned `Duplicate` on
+    // any primary-key hit without comparing the stored contract, so re-dispatching the same
+    // `(event_id, agent_id)` with a different description, capability set or limits silently
+    // kept the first contract and discarded the second. First-write-wins is still the
+    // semantics, but the caller is now told when their contract was the one dropped.
+    let tmp = TempDir::new().expect("tmp");
+    let store = open(&tmp.path().join("events.sqlite3"));
+    let first = task("owner", "agent:investigator");
+    assert_eq!(
+        store.write_task(&first).expect("write"),
+        TaskWriteOutcome::Fresh
+    );
+
+    // Same event_id and agent_id so the task identity matches, but limits differ (an
+    // operator edited the rule's wall clock between a park and its retry).
+    let second = Task::queued(
+        &event_id(),
+        Attribution {
+            user: UserId::new("owner").expect("test user"),
+            worker: WorkerId::new("cli").expect("static test id"),
+            agent: ExecutingAgent::Agent {
+                id: AgentId::new("agent:investigator").expect("test agent"),
+            },
+        },
+        TaskDescription::new("Explain why thread T1 is unresolved").expect("non-blank"),
+        RepositoryContext::new(
+            "octo-org",
+            "project",
+            PullRequestNumber::new(7).expect("seven"),
+            "0f7a1dcb3f6a7a27e2b8b2cd8f2f8f6d4bb9e3a1",
+        )
+        .expect("every field present"),
+        CapabilitySet::new([Capability::ReadWorktree, Capability::ReadReviewThreads]),
+        TaskLimits::new(1_200, 65_536).expect("both non-zero"),
+    )
+    .expect("the attribution names an agent");
+    assert_eq!(first.id(), second.id(), "identity must match for this test");
+
+    assert_eq!(
+        store.write_task(&second).expect("second write"),
+        TaskWriteOutcome::ContractMismatch
+    );
+
+    // The stored row is untouched: the first contract still stands.
+    let stored = store
+        .read_task(first.id())
+        .expect("read")
+        .expect("row still there");
+    assert_eq!(stored.limits().wall_clock_secs(), 600);
+    assert_eq!(store.list_tasks().expect("list").len(), 1);
+}
+
+#[test]
+fn rewriting_the_same_identity_with_a_different_description_is_a_mismatch() {
+    // Same shape as the limits case, for the second field of the contract.
+    let tmp = TempDir::new().expect("tmp");
+    let store = open(&tmp.path().join("events.sqlite3"));
+    let first = task("owner", "agent:investigator");
+    assert_eq!(
+        store.write_task(&first).expect("write"),
+        TaskWriteOutcome::Fresh
+    );
+    let second = Task::queued(
+        &event_id(),
+        Attribution {
+            user: UserId::new("owner").expect("test user"),
+            worker: WorkerId::new("cli").expect("static test id"),
+            agent: ExecutingAgent::Agent {
+                id: AgentId::new("agent:investigator").expect("test agent"),
+            },
+        },
+        TaskDescription::new("A different question").expect("non-blank"),
+        RepositoryContext::new(
+            "octo-org",
+            "project",
+            PullRequestNumber::new(7).expect("seven"),
+            "0f7a1dcb3f6a7a27e2b8b2cd8f2f8f6d4bb9e3a1",
+        )
+        .expect("every field present"),
+        CapabilitySet::new([Capability::ReadWorktree, Capability::ReadReviewThreads]),
+        TaskLimits::new(600, 65_536).expect("both non-zero"),
+    )
+    .expect("the attribution names an agent");
+    assert_eq!(first.id(), second.id());
+    assert_eq!(
+        store.write_task(&second).expect("second write"),
+        TaskWriteOutcome::ContractMismatch
+    );
+    let stored = store
+        .read_task(first.id())
+        .expect("read")
+        .expect("row still there");
+    assert_eq!(
+        stored.description().as_str(),
+        "Explain why thread T1 is unresolved"
+    );
+}
+
+#[test]
+fn rewriting_the_same_identity_with_a_different_capability_set_is_a_mismatch() {
+    // The third field of the contract. A narrower set is written the second time; the first
+    // row still stands with its broader set, and the caller is told so.
+    let tmp = TempDir::new().expect("tmp");
+    let store = open(&tmp.path().join("events.sqlite3"));
+    let first = task("owner", "agent:investigator");
+    assert_eq!(
+        store.write_task(&first).expect("write"),
+        TaskWriteOutcome::Fresh
+    );
+    let second = Task::queued(
+        &event_id(),
+        Attribution {
+            user: UserId::new("owner").expect("test user"),
+            worker: WorkerId::new("cli").expect("static test id"),
+            agent: ExecutingAgent::Agent {
+                id: AgentId::new("agent:investigator").expect("test agent"),
+            },
+        },
+        TaskDescription::new("Explain why thread T1 is unresolved").expect("non-blank"),
+        RepositoryContext::new(
+            "octo-org",
+            "project",
+            PullRequestNumber::new(7).expect("seven"),
+            "0f7a1dcb3f6a7a27e2b8b2cd8f2f8f6d4bb9e3a1",
+        )
+        .expect("every field present"),
+        CapabilitySet::new([Capability::ReadWorktree]),
+        TaskLimits::new(600, 65_536).expect("both non-zero"),
+    )
+    .expect("the attribution names an agent");
+    assert_eq!(first.id(), second.id());
+    assert_eq!(
+        store.write_task(&second).expect("second write"),
+        TaskWriteOutcome::ContractMismatch
+    );
 }
 
 #[test]

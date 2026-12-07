@@ -144,15 +144,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   outside" has nothing to assert against. The check lands with the slice that spawns the
   child, and the shape is that the spawn's working directory is the claimed path and the
   child inherits no path outside it (ADR-0024).
-- [feature] `EventStore::write_task` returns `WriteOutcome::Duplicate` on any primary-key hit
-  without comparing the stored contract, so re-dispatching the same `(event_id, agent_id)` with
-  a different description, capability set or limits silently keeps the first contract and
-  discards the second. First-write-wins is the deliberate semantics (`write` and
-  `write_reaction` behave the same way, and the task is already queued), but a caller cannot
-  tell "the same task" from "a different contract under the same identity", which matters once
-  an operator edits a rule's limits between a park and its retry. Fix by comparing the stored
-  contract on a duplicate and returning a distinguishable outcome, not by overwriting the row.
-  Found by the 2026-11-25 adversarial review of slice 0025 (ADR-0023).
 - [deferred] A task row does not name the observation it was dispatched from. `task_id` is
   `sha256({event_id}:{agent_id})`, which proves the link in one direction but is not
   reversible, so "which observed event produced this task" cannot be answered from the row.

@@ -48,6 +48,30 @@ pub enum WriteOutcome {
     Duplicate,
 }
 
+/// What a [`write_task`] call did.
+///
+/// Dedicated to tasks because they carry a *contract* (description, capabilities, limits) that
+/// an observation and a reaction do not. First-write-wins is the deliberate semantics, so the
+/// stored row is kept on any duplicate; the new variant lets a caller tell "re-dispatching the
+/// same contract" (benign idempotency) from "a second caller asking for a different contract
+/// under the same identity" (the contract they submitted was dropped, which is a decision only
+/// they can act on). Found by the 2026-11-25 adversarial review of slice 0025.
+///
+/// [`write_task`]: EventStore::write_task
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskWriteOutcome {
+    /// A new row was inserted.
+    Fresh,
+    /// A row with this task id was already present and its stored contract matches the one
+    /// submitted. The stored row stands; nothing was changed.
+    Duplicate,
+    /// A row with this task id was already present and its stored contract differs from the
+    /// one submitted. The stored row stands; the submitted contract was not written. The
+    /// caller decides whether to treat this as an error (an operator edited a rule's limits
+    /// between a park and its retry) or to proceed with the stored contract.
+    ContractMismatch,
+}
+
 /// Something the store could not do.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -640,9 +664,16 @@ impl EventStore {
     ///
     /// Owner scoping runs first, the same way [`write`] and [`write_reaction`] do it
     /// (invariant 7). The task identity is derived from the observation and the agent, so a
-    /// retried dispatch of the same observation returns [`WriteOutcome::Duplicate`] and the
-    /// first row stands, which is what keeps a parked-and-retried tick from starting a second
-    /// agent on the same pull request (ADR-0023).
+    /// retried dispatch of the same observation returns [`TaskWriteOutcome::Duplicate`] and
+    /// the first row stands, which is what keeps a parked-and-retried tick from starting a
+    /// second agent on the same pull request (ADR-0023).
+    ///
+    /// First-write-wins extends to the contract: description, capabilities and limits are
+    /// the fields a caller chooses at dispatch, and a second caller asking for a different
+    /// contract under the same identity gets [`TaskWriteOutcome::ContractMismatch`] without
+    /// a row rewrite. Overwriting would make an operator edit of a rule's limits take effect
+    /// retroactively on an already-queued attempt, which is not what first-write-wins means.
+    /// Found by the 2026-11-25 adversarial review of slice 0025.
     ///
     /// [`write`]: Self::write
     /// [`write_reaction`]: Self::write_reaction
@@ -652,7 +683,7 @@ impl EventStore {
     /// Returns [`StoreError`] on an owner mismatch, a task whose attribution names no agent,
     /// a value that does not fit a SQLite integer, a timestamp-format error, or a SQLite
     /// error other than a primary key conflict.
-    pub fn write_task(&self, task: &Task) -> Result<WriteOutcome, StoreError> {
+    pub fn write_task(&self, task: &Task) -> Result<TaskWriteOutcome, StoreError> {
         let attribution = task.attribution();
         if attribution.user.as_str() != self.owner.as_str() {
             return Err(StoreError::OwnerMismatch {
@@ -709,11 +740,29 @@ impl EventStore {
             ],
         );
         match result {
-            Ok(_) => Ok(WriteOutcome::Fresh),
+            Ok(_) => Ok(TaskWriteOutcome::Fresh),
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.extended_code == SQLITE_CONSTRAINT_PRIMARYKEY =>
             {
-                Ok(WriteOutcome::Duplicate)
+                // A row at this identity already exists. First-write-wins keeps it, but the
+                // caller is told whether their contract was the one stored or whether a
+                // different contract was silently dropped. `read_task` is owner-scoped, so a
+                // row belonging to another user would read as absent here and the duplicate
+                // then means an identity collision across owners, which would be a corruption
+                // rather than a benign re-dispatch; it is reported as `Duplicate` because the
+                // store is scoped to one owner and the row belongs to that owner by
+                // construction (the insert above checks `attribution.user == self.owner`).
+                let stored = self.read_task(task.id())?;
+                let matches_contract = stored.is_some_and(|row| {
+                    row.description() == task.description()
+                        && row.capabilities() == task.capabilities()
+                        && row.limits() == task.limits()
+                });
+                if matches_contract {
+                    Ok(TaskWriteOutcome::Duplicate)
+                } else {
+                    Ok(TaskWriteOutcome::ContractMismatch)
+                }
             }
             Err(error) => Err(error.into()),
         }
