@@ -16,8 +16,8 @@ use contributron_poll::{
 };
 use contributron_react::{
     ClientFuture, ExistingComment, MergeableHistory, ProviderClient, ProviderError,
-    combine_rule_results, react, react_merge_conflicts_cleared, react_needs_rebase_label,
-    react_review_requested,
+    RequestReviewerOutcome, combine_rule_results, react, react_merge_conflicts_cleared,
+    react_needs_rebase_label, react_review_requested,
 };
 use contributron_store::EventStore;
 use std::env::VarError;
@@ -661,11 +661,11 @@ impl ProviderClient for MissingTokenClient {
         })
     }
 
-    fn request_reviewers<'a>(
+    fn request_reviewer<'a>(
         &'a self,
         _locator: &'a PullRequestLocator,
-        _reviewers: &'a [AuthorLogin],
-    ) -> ClientFuture<'a, ()> {
+        _reviewer: &'a AuthorLogin,
+    ) -> ClientFuture<'a, RequestReviewerOutcome> {
         Box::pin(async {
             Err(ProviderError::Client(
                 "no GitHub token available for the write path. Pass --token-path, set \

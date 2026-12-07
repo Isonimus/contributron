@@ -13,7 +13,9 @@
 
 use contributron_domain::pull_request::{AuthorLogin, Label};
 use contributron_poll::PullRequestLocator;
-use contributron_react::{ClientFuture, ExistingComment, ProviderClient, ProviderError};
+use contributron_react::{
+    ClientFuture, ExistingComment, ProviderClient, ProviderError, RequestReviewerOutcome,
+};
 
 /// GitHub's maximum page size on the issues and labels endpoints.
 ///
@@ -259,23 +261,64 @@ impl ProviderClient for GitHubClient {
         })
     }
 
-    /// Slice 0017: request a review from one or more users on a pull request. Team review
-    /// requests are not emitted by the review-requested rule; the GitHub call takes both
-    /// axes and the empty team list carries the intent.
-    fn request_reviewers<'a>(
+    /// Slice 0017: request a review from one user on a pull request. Team review requests
+    /// are not emitted by the review-requested rule; the GitHub call takes both axes and
+    /// the empty team list carries the intent. A per-login call is what lets the reactor
+    /// tell "this specific reviewer cannot be requested" (422/404 on this login) from a
+    /// transient error that should park the tick.
+    fn request_reviewer<'a>(
         &'a self,
         locator: &'a PullRequestLocator,
-        reviewers: &'a [AuthorLogin],
-    ) -> ClientFuture<'a, ()> {
+        reviewer: &'a AuthorLogin,
+    ) -> ClientFuture<'a, RequestReviewerOutcome> {
         Box::pin(async move {
-            let users: Vec<String> = reviewers.iter().map(|r| r.as_str().to_owned()).collect();
+            let users = vec![reviewer.as_str().to_owned()];
             let teams: Vec<String> = Vec::new();
-            self.inner
+            match self
+                .inner
                 .pulls(&locator.owner, &locator.repo)
                 .request_reviews(locator.number, users, teams)
                 .await
-                .map_err(|e| ProviderError::Client(format!("requesting reviewers: {e}")))?;
-            Ok(())
+            {
+                Ok(_) => Ok(RequestReviewerOutcome::Requested),
+                Err(error) => match classify_request_reviewer_error(&error) {
+                    RejectionClass::Rejected { reason } => {
+                        Ok(RequestReviewerOutcome::Rejected { reason })
+                    }
+                    RejectionClass::Transient => Err(ProviderError::Client(format!(
+                        "requesting reviewer {}: {}",
+                        reviewer.as_str(),
+                        error
+                    ))),
+                },
+            }
         })
     }
+}
+
+/// How the GitHub error maps onto the rule's two channels.
+///
+/// Rejected is a per-login dead end (422 "Reviewer cannot be requested from X", 404 "user
+/// does not exist"); Transient is anything else and goes through the park-retry path.
+enum RejectionClass {
+    Rejected { reason: String },
+    Transient,
+}
+
+/// Classify an `octocrab::Error` for the per-login request. Status codes are read from the
+/// `GitHub` variant; any other variant is transient by definition because it never reached
+/// a response.
+fn classify_request_reviewer_error(error: &octocrab::Error) -> RejectionClass {
+    if let octocrab::Error::GitHub { source, .. } = error {
+        let status = source.status_code.as_u16();
+        // 422 is the documented response for a reviewer GitHub refuses on this PR (the PR
+        // author, a suspended account, a user not in the org). 404 covers a user who no
+        // longer exists. Both are permanent for this login.
+        if status == 422 || status == 404 {
+            return RejectionClass::Rejected {
+                reason: format!("GitHub {status}: {}", source.message),
+            };
+        }
+    }
+    RejectionClass::Transient
 }

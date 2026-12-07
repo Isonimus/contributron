@@ -75,11 +75,12 @@ async fn fires_on_draft_to_ready_transition() {
         }
         other => panic!("expected Posted, got {other:?}"),
     }
-    let calls = client.request_reviewers_calls();
+    // Per-login split: one call per reviewer, in the configured order, so a single 422 on
+    // one entry cannot block the rest.
+    let calls = client.request_reviewer_calls();
     assert_eq!(
         calls,
-        vec![vec!["reviewer-one".to_owned(), "reviewer-two".to_owned()]],
-        "write should carry both missing reviewers in the configured order",
+        vec!["reviewer-one".to_owned(), "reviewer-two".to_owned()],
     );
 }
 
@@ -107,7 +108,7 @@ async fn no_transition_on_stable_ready() {
 
     assert!(matches!(outcome, ReactionOutcome::NotApplicable));
     assert!(
-        client.request_reviewers_calls().is_empty(),
+        client.request_reviewer_calls().is_empty(),
         "no write when no transition",
     );
 }
@@ -136,7 +137,7 @@ async fn already_settled_when_every_reviewer_present() {
 
     assert!(matches!(outcome, ReactionOutcome::AlreadySettled));
     assert!(
-        client.request_reviewers_calls().is_empty(),
+        client.request_reviewer_calls().is_empty(),
         "no write when every reviewer is already on the list",
     );
 }
@@ -158,7 +159,7 @@ async fn not_applicable_when_prior_is_none() {
 
     assert!(matches!(outcome, ReactionOutcome::NotApplicable));
     assert!(
-        client.request_reviewers_calls().is_empty(),
+        client.request_reviewer_calls().is_empty(),
         "no write when prior is None",
     );
 }
@@ -187,7 +188,7 @@ async fn not_applicable_when_no_reviewers_configured() {
     assert!(matches!(outcome, ReactionOutcome::NotApplicable));
     // With no reviewers configured the client is not touched at all: not for the list, not
     // for the write. A token-less watch is safe.
-    assert!(client.request_reviewers_calls().is_empty());
+    assert!(client.request_reviewer_calls().is_empty());
     assert_eq!(client.requested_reviewers_snapshot(), Vec::<String>::new());
 }
 
@@ -227,11 +228,12 @@ async fn subset_requests_only_missing_reviewers() {
         },
         other => panic!("expected Posted, got {other:?}"),
     }
-    let calls = client.request_reviewers_calls();
+    let calls = client.request_reviewer_calls();
     assert_eq!(
         calls,
-        vec![vec!["reviewer-two".to_owned(), "reviewer-three".to_owned()]],
-        "write must carry only the missing subset, not the full configured list",
+        vec!["reviewer-two".to_owned(), "reviewer-three".to_owned()],
+        "per-login split: one call per missing reviewer in configured order, and the \
+         already-present one is not touched",
     );
 }
 
@@ -258,7 +260,7 @@ async fn ready_to_draft_is_not_applicable() {
 
     assert!(matches!(outcome, ReactionOutcome::NotApplicable));
     assert!(
-        client.request_reviewers_calls().is_empty(),
+        client.request_reviewer_calls().is_empty(),
         "the reverse transition must not fire",
     );
 }
@@ -303,10 +305,10 @@ async fn skips_pr_author_from_configured_reviewers() {
         },
         other => panic!("expected Posted, got {other:?}"),
     }
-    let calls = client.request_reviewers_calls();
+    let calls = client.request_reviewer_calls();
     assert_eq!(
         calls,
-        vec![vec!["bob".to_owned()]],
+        vec!["bob".to_owned()],
         "only non-author reviewers reach the provider",
     );
 }
@@ -338,7 +340,7 @@ async fn already_settled_when_only_candidate_is_the_pr_author() {
 
     assert!(matches!(outcome, ReactionOutcome::AlreadySettled));
     assert!(
-        client.request_reviewers_calls().is_empty(),
+        client.request_reviewer_calls().is_empty(),
         "no write when the only configured reviewer is the author",
     );
 }
@@ -371,7 +373,151 @@ async fn case_insensitive_against_present_reviewers() {
 
     assert!(matches!(outcome, ReactionOutcome::AlreadySettled));
     assert!(
-        client.request_reviewers_calls().is_empty(),
+        client.request_reviewer_calls().is_empty(),
         "no write when the configured login differs only in case from a present one",
+    );
+}
+
+#[tokio::test]
+async fn one_rejected_reviewer_does_not_block_the_rest() {
+    // The per-login split closes the ledger item: before the split, GitHub's 422 on one
+    // entry (a suspended account, a reviewer no longer in the org) failed the whole
+    // batched write and parked the tick forever. Now each login is its own call, and a
+    // rejection on one does not stop the others from being requested.
+    let (owner, worker) = owner_worker();
+    let loc = locator();
+    let client = FakeClient::default();
+    client.set_requested_reviewers([]);
+    client.set_request_reviewer_rejection(
+        "reviewer-suspended",
+        "Reviewer cannot be requested from reviewer-suspended",
+    );
+    let prior = pr_with_draft(true);
+    let new = pr_with_draft(false);
+    let reviewers = vec![
+        login("reviewer-one"),
+        login("reviewer-suspended"),
+        login("reviewer-three"),
+    ];
+
+    let outcome = react_review_requested(
+        &owner,
+        &worker,
+        &loc,
+        Some(&prior),
+        &new,
+        &client,
+        &reviewers,
+    )
+    .await
+    .expect("rule");
+
+    match outcome {
+        ReactionOutcome::Posted { receipt } => match &receipt.kind {
+            ReactionKind::ReviewRequested { reviewers: req } => {
+                let names: Vec<String> = req.iter().map(|r| r.as_str().to_owned()).collect();
+                assert_eq!(
+                    names,
+                    vec!["reviewer-one", "reviewer-three"],
+                    "the receipt holds only the reviewers whose request was accepted",
+                );
+            }
+            other => panic!("expected ReviewRequested receipt, got {other:?}"),
+        },
+        other => panic!("expected Posted, got {other:?}"),
+    }
+
+    // Every configured reviewer was asked (per-login split), including the rejected one,
+    // so the operator can trace which login was refused.
+    assert_eq!(
+        client.request_reviewer_calls(),
+        vec![
+            "reviewer-one".to_owned(),
+            "reviewer-suspended".to_owned(),
+            "reviewer-three".to_owned()
+        ],
+    );
+    // And only the accepted ones landed on the server-side list.
+    assert_eq!(
+        client.requested_reviewers_snapshot(),
+        vec!["reviewer-one".to_owned(), "reviewer-three".to_owned()],
+    );
+}
+
+#[tokio::test]
+async fn every_reviewer_rejected_is_already_settled_not_a_posted_empty_receipt() {
+    // If the per-login split rejects every missing reviewer, nothing was written and
+    // nothing will be. The rule returns AlreadySettled rather than a Posted receipt for
+    // an empty list, so the audit trail distinguishes "we did nothing because we could
+    // not" from "we did nothing because it was already in place". Both are already-
+    // settled from the outside; the receipt-vs-no-receipt is the internal distinction.
+    let (owner, worker) = owner_worker();
+    let loc = locator();
+    let client = FakeClient::default();
+    client.set_requested_reviewers([]);
+    client.set_request_reviewer_rejection("ghost-one", "user does not exist");
+    client.set_request_reviewer_rejection("ghost-two", "user does not exist");
+    let prior = pr_with_draft(true);
+    let new = pr_with_draft(false);
+    let reviewers = vec![login("ghost-one"), login("ghost-two")];
+
+    let outcome = react_review_requested(
+        &owner,
+        &worker,
+        &loc,
+        Some(&prior),
+        &new,
+        &client,
+        &reviewers,
+    )
+    .await
+    .expect("rule");
+
+    assert!(matches!(outcome, ReactionOutcome::AlreadySettled));
+    assert_eq!(
+        client.request_reviewer_calls(),
+        vec!["ghost-one".to_owned(), "ghost-two".to_owned()],
+    );
+    assert_eq!(
+        client.requested_reviewers_snapshot(),
+        Vec::<String>::new(),
+        "nothing landed on the server-side list",
+    );
+}
+
+#[tokio::test]
+async fn a_transient_error_on_one_reviewer_parks_the_tick() {
+    // The other half of the split: a transient error (5xx, rate limit, network) is still
+    // an error the rule surfaces, so the park-retry path can retry the whole operation
+    // from scratch. A transient error is not a per-login dead end and must not be
+    // silently skipped the way a rejection is.
+    let (owner, worker) = owner_worker();
+    let loc = locator();
+    let client = FakeClient::default();
+    client.set_requested_reviewers([]);
+    client.set_request_reviewer_transient_err("reviewer-two", "503 Service Unavailable");
+    let prior = pr_with_draft(true);
+    let new = pr_with_draft(false);
+    let reviewers = vec![login("reviewer-one"), login("reviewer-two")];
+
+    let result = react_review_requested(
+        &owner,
+        &worker,
+        &loc,
+        Some(&prior),
+        &new,
+        &client,
+        &reviewers,
+    )
+    .await;
+
+    assert!(
+        result.is_err(),
+        "a transient error on any reviewer surfaces so the tick parks, got {result:?}",
+    );
+    // The first call did happen before the error, and the operator can see it did.
+    assert_eq!(
+        client.request_reviewer_calls(),
+        vec!["reviewer-one".to_owned(), "reviewer-two".to_owned()],
     );
 }

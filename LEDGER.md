@@ -112,14 +112,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   the upstream status and either migrate to `jiff` (the sibling-crate replacement the
   advisory points at) or wait for the ecosystem to migrate transitively. Imported from the
   GitHub-issue tracker on 2026-11-25 under ADR-0018 (ADR-0018).
-- [feature] Split `GitHubClient::request_reviewers` into per-login calls so one bad entry
-  does not block the rest. The current call batches every missing reviewer and GitHub's
-  422 ("Reviewer cannot be requested from X") fails the whole write, parking the tick for
-  a retry-forever loop (the park-on-error contract in `advance_or_park`). The PR-author
-  case is fixed at the rule layer in slice 0017, but any other provider-side rejection
-  (a suspended account, a reviewer no longer in the org) still has the same shape. Split
-  the write so a single 422 is recorded against one agent id and the rest succeed. Found
-  by the 2026-11-25 adversarial review of slice 0017 (finding 1) (ADR-0001).
 - [bug] A reclaimed attempt whose worktree could not be cleared is never revisited. The pass
   reports the `CleanupFailure` and the row is correctly `Lost`, but reconciliation reads only
   `Running` rows, so the locked worktree and its branch stay until an operator resolves them.

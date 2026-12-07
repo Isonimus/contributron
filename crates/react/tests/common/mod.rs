@@ -15,7 +15,9 @@ use contributron_domain::pull_request::{
 use contributron_poll::PullRequestLocator;
 use contributron_react::{
     ClientFuture, ExistingComment, MergeableHistory, ProviderClient, ProviderError,
+    RequestReviewerOutcome,
 };
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -130,8 +132,16 @@ pub struct FakeClient {
     removed_labels: Mutex<Vec<String>>,
     requested_reviewers: Mutex<Vec<String>>,
     requested_reviewers_err: Mutex<Option<String>>,
-    request_reviewers_err: Mutex<Option<String>>,
-    request_reviewers_calls: Mutex<Vec<Vec<String>>>,
+    /// Transient per-login errors: set one, consumed by the next `request_reviewer` on
+    /// that login, propagated as `ProviderError::Client`.
+    request_reviewer_errs: Mutex<BTreeMap<String, String>>,
+    /// Permanent per-login rejections (the 422/404 class). A login listed here is reported
+    /// as `RequestReviewerOutcome::Rejected` on every `request_reviewer` call for it, so a
+    /// retry would see the same answer.
+    request_reviewer_rejections: Mutex<BTreeMap<String, String>>,
+    /// Every login `request_reviewer` was called with, in order. One entry per call, so a
+    /// test can assert the per-login split happened.
+    request_reviewer_calls: Mutex<Vec<String>>,
 }
 
 impl Default for FakeClient {
@@ -148,8 +158,9 @@ impl Default for FakeClient {
             removed_labels: Mutex::new(Vec::new()),
             requested_reviewers: Mutex::new(Vec::new()),
             requested_reviewers_err: Mutex::new(None),
-            request_reviewers_err: Mutex::new(None),
-            request_reviewers_calls: Mutex::new(Vec::new()),
+            request_reviewer_errs: Mutex::new(BTreeMap::new()),
+            request_reviewer_rejections: Mutex::new(BTreeMap::new()),
+            request_reviewer_calls: Mutex::new(Vec::new()),
         }
     }
 }
@@ -234,20 +245,41 @@ impl FakeClient {
             .expect("requested_reviewers_err") = Some(message.into());
     }
 
-    /// Force the `request_reviewers` call to error on the next call.
-    pub fn set_request_reviewers_err(&self, message: impl Into<String>) {
-        *self
-            .request_reviewers_err
+    /// Force the next `request_reviewer` call for `login` to return a transient error. The
+    /// error is consumed by that call; subsequent calls for the same login succeed unless
+    /// another error is seeded. This is the shape callers use to drive the park-retry
+    /// path.
+    pub fn set_request_reviewer_transient_err(
+        &self,
+        login: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.request_reviewer_errs
             .lock()
-            .expect("request_reviewers_err") = Some(message.into());
+            .expect("request_reviewer_errs")
+            .insert(login.into(), message.into());
     }
 
-    /// Everything `request_reviewers` was called with, in order (each call's full argument
-    /// list, so a test can assert the exact subset the rule computed).
-    pub fn request_reviewers_calls(&self) -> Vec<Vec<String>> {
-        self.request_reviewers_calls
+    /// Force every `request_reviewer` call for `login` to return
+    /// `RequestReviewerOutcome::Rejected` with `reason`. Rejection is persistent (the
+    /// 422/404 class), so a retry sees the same answer.
+    pub fn set_request_reviewer_rejection(
+        &self,
+        login: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        self.request_reviewer_rejections
             .lock()
-            .expect("request_reviewers_calls")
+            .expect("request_reviewer_rejections")
+            .insert(login.into(), reason.into());
+    }
+
+    /// Every login `request_reviewer` was called with, in order. One entry per call, so a
+    /// test can assert the per-login split happened and in which order.
+    pub fn request_reviewer_calls(&self) -> Vec<String> {
+        self.request_reviewer_calls
+            .lock()
+            .expect("request_reviewer_calls")
             .clone()
     }
 
@@ -394,37 +426,48 @@ impl ProviderClient for FakeClient {
         })
     }
 
-    fn request_reviewers<'a>(
+    fn request_reviewer<'a>(
         &'a self,
         _locator: &'a PullRequestLocator,
-        reviewers: &'a [AuthorLogin],
-    ) -> ClientFuture<'a, ()> {
-        let names: Vec<String> = reviewers.iter().map(|r| r.as_str().to_owned()).collect();
+        reviewer: &'a AuthorLogin,
+    ) -> ClientFuture<'a, RequestReviewerOutcome> {
+        let name = reviewer.as_str().to_owned();
         Box::pin(async move {
-            if let Some(msg) = self
-                .request_reviewers_err
+            self.request_reviewer_calls
                 .lock()
-                .map_err(|e| ProviderError::Client(format!("poisoned request_reviewers_err: {e}")))?
-                .take()
+                .map_err(|e| {
+                    ProviderError::Client(format!("poisoned request_reviewer_calls: {e}"))
+                })?
+                .push(name.clone());
+            // Transient error: consumed by this call so a follow-up succeeds.
+            if let Some(msg) = self
+                .request_reviewer_errs
+                .lock()
+                .map_err(|e| ProviderError::Client(format!("poisoned request_reviewer_errs: {e}")))?
+                .remove(&name)
             {
                 return Err(ProviderError::Client(msg));
             }
-            self.request_reviewers_calls
+            // Permanent rejection: a retry sees the same reason.
+            if let Some(reason) = self
+                .request_reviewer_rejections
                 .lock()
                 .map_err(|e| {
-                    ProviderError::Client(format!("poisoned request_reviewers_calls: {e}"))
+                    ProviderError::Client(format!("poisoned request_reviewer_rejections: {e}"))
                 })?
-                .push(names.clone());
+                .get(&name)
+                .cloned()
+            {
+                return Ok(RequestReviewerOutcome::Rejected { reason });
+            }
             let mut guard = self
                 .requested_reviewers
                 .lock()
                 .map_err(|e| ProviderError::Client(format!("poisoned requested_reviewers: {e}")))?;
-            for name in names {
-                if !guard.iter().any(|r| r == &name) {
-                    guard.push(name);
-                }
+            if !guard.iter().any(|r| r == &name) {
+                guard.push(name);
             }
-            Ok(())
+            Ok(RequestReviewerOutcome::Requested)
         })
     }
 }

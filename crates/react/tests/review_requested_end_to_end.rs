@@ -24,7 +24,7 @@ use contributron_poll::{
 };
 use contributron_react::{
     ClientFuture, ExistingComment, ProviderClient, ProviderError, REVIEW_REQUESTED_RULE_AGENT_ID,
-    ReactionOutcome, react_review_requested,
+    ReactionOutcome, RequestReviewerOutcome, react_review_requested,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -175,10 +175,11 @@ async fn draft_to_ready_transition_requests_the_configured_reviewers() {
         ticks[1].reaction,
     );
 
-    let calls = client.request_reviewers_calls();
+    let calls = client.request_reviewer_calls();
     assert_eq!(
         calls,
-        vec![vec!["reviewer-one".to_owned(), "reviewer-two".to_owned()]],
+        vec!["reviewer-one".to_owned(), "reviewer-two".to_owned()],
+        "per-login split: one call per missing reviewer in configured order",
     );
     assert_eq!(
         client.requested_reviewers_snapshot(),
@@ -242,11 +243,11 @@ impl ProviderClient for MissingTokenClient {
         Box::pin(async { Err(ProviderError::Client(MISSING_CREDENTIAL.to_owned())) })
     }
 
-    fn request_reviewers<'a>(
+    fn request_reviewer<'a>(
         &'a self,
         _locator: &'a PullRequestLocator,
-        _reviewers: &'a [AuthorLogin],
-    ) -> ClientFuture<'a, ()> {
+        _reviewer: &'a AuthorLogin,
+    ) -> ClientFuture<'a, RequestReviewerOutcome> {
         Box::pin(async { Err(ProviderError::Client(MISSING_CREDENTIAL.to_owned())) })
     }
 }

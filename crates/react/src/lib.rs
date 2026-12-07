@@ -205,18 +205,50 @@ pub trait ProviderClient: Send + Sync {
         locator: &'a PullRequestLocator,
     ) -> ClientFuture<'a, Vec<AuthorLogin>>;
 
-    /// Request a review from the named reviewers on a pull request (slice 0017). The call
-    /// is additive: a reviewer already on the review-request list is a no-op server-side,
-    /// but the rule short-circuits before calling this with an empty or redundant list.
+    /// Request a review from one reviewer on a pull request (slice 0017; per-login split
+    /// shipped against the `request_reviewers` ledger item). The call is additive: a
+    /// reviewer already on the review-request list is a no-op server-side, but the rule
+    /// short-circuits before calling this for a reviewer it already saw on the list.
+    ///
+    /// A per-login call is what separates "this specific reviewer cannot be requested"
+    /// (a suspended account, a reviewer no longer in the org, the PR author) from a
+    /// transient error that should park the tick. The first class returns
+    /// [`RequestReviewerOutcome::Rejected`]; a retry would produce the same rejection, so
+    /// the rule skips the login and moves on. The second class returns a
+    /// [`ProviderError::Client`], which the park-retry path handles the same way it does
+    /// every other transient error. Before the split, a single 422 on one reviewer failed
+    /// the whole batched write and parked the tick forever.
     ///
     /// # Errors
     ///
-    /// Returns [`ProviderError`] if the provider call fails.
-    fn request_reviewers<'a>(
+    /// Returns [`ProviderError`] if the provider call fails for a transient reason
+    /// (transport, 5xx, rate limit); a per-reviewer rejection is reported as
+    /// [`RequestReviewerOutcome::Rejected`] rather than an error.
+    fn request_reviewer<'a>(
         &'a self,
         locator: &'a PullRequestLocator,
-        reviewers: &'a [AuthorLogin],
-    ) -> ClientFuture<'a, ()>;
+        reviewer: &'a AuthorLogin,
+    ) -> ClientFuture<'a, RequestReviewerOutcome>;
+}
+
+/// What one [`ProviderClient::request_reviewer`] call did.
+///
+/// Dedicated to the per-login split: the provider accepted the request, or it rejected
+/// this specific reviewer non-retryably. A transient error is still a `Result::Err` from
+/// the trait method, because the park-retry path cares about exactly that distinction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestReviewerOutcome {
+    /// The provider accepted the request and the reviewer is now on the review-request
+    /// list.
+    Requested,
+    /// The provider rejected this specific reviewer non-retryably (a 422/404-class
+    /// response: a suspended account, a user no longer in the org, a reviewer who cannot
+    /// be requested for this pull request). Retrying would produce the same rejection.
+    Rejected {
+        /// What the provider said. Carried into the rule's receipt so an operator can see
+        /// why a configured reviewer was skipped, without needing to read provider logs.
+        reason: String,
+    },
 }
 
 /// One concrete write a rule produced (slice 0016).
@@ -597,9 +629,10 @@ pub async fn react_review_requested(
     let present = client.list_requested_reviewers(locator).await?;
     let mut missing = missing_reviewers(reviewers, &present);
     // 2026-11-25 adversarial review finding 1: GitHub rejects a review request that names
-    // the PR author with 422, which fails the whole batched call and parks the tick for a
-    // retry-forever loop. Drop the author here so the rest of the configured list still
-    // gets asked. Case-insensitive because GitHub logins are ASCII-insensitive.
+    // the PR author with 422. Dropping it here is a cheap pre-check we can make without
+    // the provider (the author is on the observation), on top of the per-login split
+    // below which handles the general case where the rejection is not known in advance.
+    // Case-insensitive because GitHub logins are ASCII-insensitive.
     if let PullRequestAuthor::Account { login } = &new.author {
         missing.retain(|r| !r.as_str().eq_ignore_ascii_case(login.as_str()));
     }
@@ -607,11 +640,29 @@ pub async fn react_review_requested(
         return Ok(ReactionOutcome::AlreadySettled);
     }
 
-    client.request_reviewers(locator, &missing).await?;
+    // Per-login split: one bad entry does not block the rest, and a 422 on a specific
+    // reviewer does not park the tick for a retry-forever loop. Transient errors still
+    // propagate through `?` and park the way every other transient error does.
+    let mut requested: Vec<AuthorLogin> = Vec::with_capacity(missing.len());
+    for login in missing {
+        match client.request_reviewer(locator, &login).await? {
+            RequestReviewerOutcome::Requested => requested.push(login),
+            RequestReviewerOutcome::Rejected { .. } => {}
+        }
+    }
+    if requested.is_empty() {
+        // Every missing reviewer was rejected non-retryably. Nothing was written and
+        // nothing will be, so the tick is already settled rather than a Posted receipt
+        // for an empty list.
+        return Ok(ReactionOutcome::AlreadySettled);
+    }
+
     Ok(ReactionOutcome::Posted {
         receipt: ReactionReceipt {
             attribution: attribution_for(owner, worker, REVIEW_REQUESTED_RULE_AGENT_ID)?,
-            kind: ReactionKind::ReviewRequested { reviewers: missing },
+            kind: ReactionKind::ReviewRequested {
+                reviewers: requested,
+            },
         },
     })
 }

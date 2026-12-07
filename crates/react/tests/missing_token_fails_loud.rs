@@ -24,7 +24,7 @@ use contributron_domain::pull_request::{AuthorLogin, Label, Mergeable};
 use contributron_poll::PullRequestLocator;
 use contributron_react::{
     ClientFuture, ExistingComment, MergeableHistory, ProviderClient, ProviderError, ReactError,
-    react, react_needs_rebase_label, react_review_requested,
+    RequestReviewerOutcome, react, react_needs_rebase_label, react_review_requested,
 };
 use std::sync::Mutex;
 
@@ -102,12 +102,12 @@ impl ProviderClient for NoCredentialClient {
         Box::pin(async { Err(ProviderError::Client(MISSING_CREDENTIAL.to_owned())) })
     }
 
-    fn request_reviewers<'a>(
+    fn request_reviewer<'a>(
         &'a self,
         _locator: &'a PullRequestLocator,
-        _reviewers: &'a [AuthorLogin],
-    ) -> ClientFuture<'a, ()> {
-        self.calls.lock().expect("calls").push("request_reviewers");
+        _reviewer: &'a AuthorLogin,
+    ) -> ClientFuture<'a, RequestReviewerOutcome> {
+        self.calls.lock().expect("calls").push("request_reviewer");
         Box::pin(async { Err(ProviderError::Client(MISSING_CREDENTIAL.to_owned())) })
     }
 }
@@ -286,7 +286,7 @@ async fn review_requested_without_a_credential_errors_before_any_write() {
 
     let calls = client.calls.lock().expect("calls").clone();
     assert!(
-        !calls.contains(&"request_reviewers"),
+        !calls.contains(&"request_reviewer"),
         "no request write should run after a failed list read, got {calls:?}",
     );
 }
