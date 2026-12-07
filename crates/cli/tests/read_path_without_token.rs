@@ -1,13 +1,14 @@
 //! Scenario 5 (read-path half) of slice 0014: `list` renders the store without any token
-//! resolution, matching ADR-0013 consequence 3 — the read path is allowed to run against
+//! resolution, matching ADR-0013 consequence 3: the read path is allowed to run against
 //! public repositories without a credential.
 //!
 //! The `watch` subcommand's end-to-end stub-fetch path lives in [`watch_then_list`]; this
 //! test exercises the two bricks the read path rests on: (1) `token::resolve_optional` with
 //! no `--token-path` returns `Ok(None)` without an env var, and (2) opening and listing the
 //! store needs nothing credentialed. The genuine network half (anonymous GraphQL against a
-//! public repository) stays on the ledger as a known gap — the capture client does not yet
-//! accept an anonymous constructor — and is deliberately not exercised here.
+//! public repository) is covered since slice 0030 by `capture_builds_anonymously.rs` in the
+//! `contributron_github` crate, which asserts the anonymous constructor succeeds; the full
+//! live-API round trip is still not asserted because the workspace carries no HTTP mock.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

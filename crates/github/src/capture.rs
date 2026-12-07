@@ -85,18 +85,37 @@ struct Variables {
 /// reject is not written, because a recorded payload nothing can read is worse than no
 /// recording: it looks like evidence.
 ///
+/// A `None` token builds an anonymous client, honouring ADR-0013 consequence 3: the read
+/// path runs against a public repository without a credential. A `Some` token is forwarded
+/// to `octocrab` via `personal_token` as before; the write path and credentialed captures
+/// are unchanged.
+///
 /// # Errors
 ///
 /// Returns [`CaptureError`] if the API call fails, the response cannot be re-encoded, or the
 /// response no longer matches what this adapter normalizes.
 pub async fn capture_pull_request(
-    token: String,
+    token: Option<String>,
     locator: &PullRequestLocator,
 ) -> Result<String, CaptureError> {
-    let client = octocrab::Octocrab::builder()
-        .personal_token(token)
-        .build()?;
+    let client = build_graphql_client(token)?;
     capture_pull_request_with(&client, locator).await
+}
+
+/// Builds the `octocrab` client the capture uses, anonymous when `token` is `None`.
+///
+/// Split out so an accidental refactor that puts `.personal_token(...)` outside a
+/// conditional is caught by a test rather than by a surprised operator on a public-repo
+/// watch (slice 0030 verification).
+pub(crate) fn build_graphql_client(
+    token: Option<String>,
+) -> Result<octocrab::Octocrab, octocrab::Error> {
+    let builder = octocrab::Octocrab::builder();
+    let builder = match token {
+        Some(t) => builder.personal_token(t),
+        None => builder,
+    };
+    builder.build()
 }
 
 async fn capture_pull_request_with(

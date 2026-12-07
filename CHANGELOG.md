@@ -11,6 +11,12 @@ milestone of observation, the first four deterministic rules of M2 with their au
 and the agent-execution scaffolding of M3 through a bounded child process in a claimed
 worktree. No agent runs yet.
 
+- **Anonymous capture client for public-repo read paths** (slice 0030, ADR-0013). The
+  GitHub capture client accepts `Option<String>` for its token and builds an anonymous
+  `octocrab` when `None`, so `watch` against a public repository runs end-to-end without
+  `CONTRIBUTRON_TOKEN` or `--token-path`. The write path still refuses credentialed calls
+  on an anonymous watch: a qualifying rule fires loud through `MissingTokenClient` rather
+  than silently no-oping.
 - **Bounded child execution in a claimed worktree** (slice 0029, ADR-0023, ADR-0024). The
   first code path that spawns a child process: it inherits the attempt's locked worktree
   as its working directory, is bounded by the wall-clock and output caps the task contract

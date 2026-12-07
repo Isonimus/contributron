@@ -322,7 +322,10 @@ fn capture(repo: &str, number: u64, out: &Path, token_path: Option<PathBuf>) -> 
         .context("starting an async runtime for the capture")?;
 
     let fixture = runtime
-        .block_on(capture_pull_request(token.expose().to_owned(), &locator))
+        .block_on(capture_pull_request(
+            Some(token.expose().to_owned()),
+            &locator,
+        ))
         .with_context(|| format!("capturing {repo}#{number}"))?;
 
     std::fs::write(out, &fixture)
@@ -388,20 +391,11 @@ async fn watch_loop(
                 repo: locator.repo.clone(),
                 number: locator.number,
             };
-            // `capture_pull_request` requires a token in this slice; anonymous public-repo
-            // access is wired through a separate adapter path in a later slice (the
-            // capture client's `personal_token` is not `Option<String>`). For the read path
-            // today, a missing token is still refused at the fetch — the slice 0014
-            // read-path test documents this as a known gap to close when the anonymous
-            // GraphQL client lands.
-            let token = token.ok_or_else(|| {
-                FetchError(
-                    "no GitHub token available. Pass --token-path, set CONTRIBUTRON_TOKEN, \
-                     or configure git credential for github.com (ADR-0013)."
-                        .to_owned(),
-                )
-            })?;
-            let raw = capture_pull_request(token.expose().to_owned(), &gh)
+            // Slice 0030: the capture client now accepts `Option<String>`, so an absent
+            // token is a legitimate anonymous public-repo read (ADR-0013 consequence 3)
+            // rather than a construction-time refusal. The write path keeps its credential
+            // check through `MissingTokenClient`; see `build_reactor` below.
+            let raw = capture_pull_request(token.map(|t| t.expose().to_owned()), &gh)
                 .await
                 .map_err(|e| FetchError(format!("{e}")))?;
             normalize_capture(&raw).map_err(|e| FetchError(format!("{e}")))

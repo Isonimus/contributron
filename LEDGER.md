@@ -90,12 +90,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   definition or track a per-transition marker (slice 0014 Design notes marker-only
   idempotency; this is the extension that follows). Found by the 2026-11-24 adversarial
   review (ADR-0001).
-- [feature] Anonymous capture client for public-repo read paths. The current
-  `crates/github/src/capture.rs` client requires a token at construction, so `watch`
-  against a public repository without `CONTRIBUTRON_TOKEN` or `--token-path` cannot run
-  end-to-end even though slice 0014 scenario 5 asserts the read path keeps working. The
-  CLI half (`list`, token resolution) does keep working; the network half does not. Add an
-  anonymous `octocrab` constructor and plumb it through (ADR-0013).
 - [bug] `chrono` 0.4 is unmaintained (RUSTSEC-2026-0543). Transitive through the dependency
   graph; `cargo audit` surfaces it on every run. No functional impact yet, but the advisory
   will remain noisy until the dependency is replaced or pinned to a maintained fork. Track

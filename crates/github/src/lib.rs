@@ -20,5 +20,15 @@ pub fn assemble_fixture_for_test(
 ) -> Result<String, capture::CaptureError> {
     capture::assemble_fixture(pages)
 }
+
+/// Test hook exposing the GraphQL client builder so the slice-0030 regression test can
+/// assert that the anonymous constructor works without reaching for an HTTP mock the
+/// workspace does not have.
+#[doc(hidden)]
+pub fn build_graphql_client_for_test(
+    token: Option<String>,
+) -> Result<octocrab::Octocrab, octocrab::Error> {
+    capture::build_graphql_client(token)
+}
 pub use client::{ClientBuildError, GitHubClient};
 pub use normalize::{NormalizeError, normalize_capture, normalize_pull_request};
