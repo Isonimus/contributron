@@ -66,6 +66,13 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   letting git fail. Close this line by re-vendoring once released (stele:ADR-0019).
 - [audit] Confirm stele rule R11 (every scripts/*-verify.mjs wired into package.json)
   behaves correctly once package.json exists; the install predates it.
+- [deferred] Bump workspace `sha2` from 0.10 to 0.11. Blocked on octocrab: 0.54.9 still
+  depends on `sha2 = "0.10"` through its hash stack, so moving the workspace pin would
+  duplicate the whole hash stack and trip `cargo deny check bans` (the exact failure the
+  Cargo.toml comment at [`workspace.dependencies`] documents, "six duplicated crates").
+  Close this line by re-opening Dependabot's bump once octocrab publishes a release whose
+  `cargo tree -i sha2` reports a single 0.11. PR #17 was closed 2026-12-07 with this
+  reason.
 
 - [feature] Sign agent-authored commits with an SSH signing key distinct from the
   operator's (`gpg.format = ssh`), so that "which identity produced this commit" is
