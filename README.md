@@ -16,7 +16,7 @@
   <a href="https://github.com/Isonimus/contributron/actions/workflows/supply-chain.yml"><img src="https://github.com/Isonimus/contributron/actions/workflows/supply-chain.yml/badge.svg" alt="Supply chain"></a>
   <img src="https://img.shields.io/badge/rust-1.100-333?logo=rust" alt="Rust 1.100">
   <a href="https://www.npmjs.com/package/@isonimus/stele"><img src="https://img.shields.io/badge/method-Stele-6E44FF" alt="Built with Stele"></a>
-  <img src="https://img.shields.io/badge/status-pre--alpha-red" alt="Status: pre-alpha, nothing built yet">
+  <img src="https://img.shields.io/badge/status-pre--alpha-red" alt="Status: pre-alpha, M1 and M2 in, M3 partly built">
 </p>
 
 <p align="center">
@@ -38,18 +38,42 @@ decisions.
 
 ## Status
 
-**It sees, remembers, watches, and now writes one comment deterministically.** The three
-slices of milestone M1 landed first: a recorded GitHub payload becomes a normalized
-observation of a pull request and its review threads (slice 0007); that observation
-persists in a local SQLite store keyed by its content identity, so re-observing the same
-state is a no-op the database enforces rather than a check the caller remembered to
-perform (slice 0009, ADR-0010); and a polling loop watches a list of pull requests on a
-per-target cadence with jitter and exponential backoff, writing each observation to the
-same store (slice 0011, ADR-0012). On top of that, M2's first deterministic rule: when a
-pull request's unresolved review-thread count transitions from non-zero to zero, the
-reactor posts one comment carrying the stable marker `<!-- contributron-rule:threads-cleared -->`,
-idempotent across restarts by scanning existing comments (slice 0014, ADR-0013). No agent
-exists yet.
+**Pre-alpha. M1 and M2 are in; M3 is partly built; no agent runs yet.** This section names
+the current milestone and links the slices that shipped; a narrated status would be a
+second tracker by another name (ADR-0006). Each slice is a frozen record of what shipped;
+the newest-first list of changes is in [`CHANGELOG.md`](CHANGELOG.md).
+
+- **M1 — Observation.** Complete. Normalize a recorded GitHub payload into a domain
+  observation ([slice 0007](slices/0007-pull-request-and-review-thread-observation.md));
+  persist it in SQLite keyed by its content identity so a redelivery is a no-op the
+  database enforces ([slice 0009](slices/0009-durable-event-store-and-deduplication.md));
+  watch one or more pull requests on a per-target cadence with jitter and backoff
+  ([slice 0011](slices/0011-polling-loop-scheduler-and-reconciliation.md)).
+- **M2 — Deterministic reaction.** Four rules, their audit record and fit-and-finish. The
+  first rule posts a comment when unresolved review threads clear
+  ([slice 0014](slices/0014-react-to-all-review-threads-resolved.md), adds the marker
+  `<!-- contributron-rule:threads-cleared -->`); the second comments when a merge
+  conflict clears ([slice 0015](slices/0015-react-to-merge-conflicts-cleared.md)); the
+  third labels and unlabels on conflict transitions
+  ([slice 0016](slices/0016-apply-needs-rebase-label-on-conflict.md)); the fourth
+  requests reviewers when a draft is marked ready
+  ([slice 0017](slices/0017-request-reviewers-on-ready.md)). Every fire writes one row
+  with the full three-identity tuple
+  ([slice 0019](slices/0019-persist-reaction-records.md)). Boundary validation
+  ([slice 0020](slices/0020-boundary-validation-hardening.md)), pagination
+  ([slice 0021](slices/0021-pagination-hardening.md)) and fail-loud at the adapter
+  ([slice 0022](slices/0022-fail-loud-provider-adapter.md)) close the hardening gaps M2
+  exposed.
+- **M3 — Agent execution.** Scaffolding in; no agent runs yet. The `Task` contract and
+  its five-state lifecycle, persisted in SQLite and guarded by a compare-and-swap
+  ([slice 0025](slices/0025-agent-task-contract-and-lifecycle-persistence.md),
+  ADR-0026); a locked worktree per attempt plus the `/proc`-backed worker-liveness
+  record and its startup reconciliation
+  ([slice 0027](slices/0027-per-attempt-worktree-isolation-and-worker-liveness.md),
+  ADR-0024, ADR-0028); and the first child-process spawn inside that worktree, bounded
+  by the limits the task contract records
+  ([slice 0029](slices/0029-bounded-child-execution-in-a-claimed-worktree.md)). The
+  Claude Code CLI adapter and the report-persistence shape are still open ledger items.
 
 Governance came first, and that ordering was deliberate. The design this project starts from
 is a multi-year platform, and the decisions that narrow it to something reachable are more

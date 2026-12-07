@@ -6,9 +6,69 @@ same commit as the change it describes. The decisions behind each entry are in
 
 ## Unreleased
 
-Nothing has been released. The repository currently contains its own governance: the
-decisions the work will obey, the sequenced plan, and the checks that enforce both.
+Nothing has been released. The repository currently contains its own governance, the first
+milestone of observation, the first four deterministic rules of M2 with their audit record,
+and the agent-execution scaffolding of M3 through a bounded child process in a claimed
+worktree. No agent runs yet.
 
+- **Bounded child execution in a claimed worktree** (slice 0029, ADR-0023, ADR-0024). The
+  first code path that spawns a child process: it inherits the attempt's locked worktree
+  as its working directory, is bounded by the wall-clock and output caps the task contract
+  records, and its exit classifies the task as `Completed` or `Failed` with the three
+  identities attached. A child that times out is killed and recorded.
+- **Per-attempt worktree isolation and worker liveness** (slice 0027, ADR-0024). A task
+  acquires a locked Git worktree at its recorded `head_sha`, released idempotently. A
+  `Running` row names its owning worker by pid, start-time and boot id, which the three-way
+  check from `/proc` turns into a definite answer on restart: alive, lost or terminated.
+  Reclaim is cleanup-first (ADR-0028), so a crash between the two statements leaves state a
+  later pass can recover rather than strand.
+- **Agent task contract and lifecycle persistence** (slice 0025, ADR-0023). The `Task`
+  contract: description, repository locator, allowed capabilities, limits. A five-state
+  machine with exactly five legal transitions, persisted in SQLite and guarded by a
+  compare-and-swap keyed on the expected state and attempt (ADR-0026). An append-only
+  `task_transitions` log is written in the same transaction as the state change, and no
+  other code path writes `tasks.state`.
+- **Fail loud at the provider adapter boundary** (slice 0022). Two silently-swallowed
+  provider shapes now stop the operation with a named error, matching invariant 3. A rule
+  that cannot verify the current provider state refuses to act rather than deciding on
+  partial evidence.
+- **Pagination hardening** (slice 0021). Four provider read paths that silently stopped at
+  page one now walk every page before a rule decides. Cursor flow is checked against a
+  recorded fixture, so a rule can no longer miss state past page one.
+- **Boundary validation for identity newtypes** (slice 0020). `UserId`, `WorkerId` and
+  `AgentId` now reject blank and whitespace-only input at the constructor, like the other
+  identity newtypes already did. A blank identity cannot reach the domain.
+- **Persisted reaction records with full three-identity attribution** (slice 0019). Every
+  rule fire now writes one row carrying the owning user, the worker and the agent, the
+  pull-request locator and the outcome. Invariant 6 holds for M2's reactive path, and the
+  `reactions` table is the join target the deferred `event_id` column will eventually use.
+- **Request reviewers when a PR is marked ready for review** (slice 0017, ADR-0012). The
+  fourth deterministic rule and the first NOTIFY-type reaction. When a pull request
+  transitions from draft to ready-for-review, each configured reviewer is requested in its
+  own call so one rejection does not block the rest.
+- **Apply a needs-rebase label on conflict** (slice 0016). The third deterministic rule,
+  and the first whose action is a label rather than a comment. The label applies on
+  transition into `Conflicting` and is removed on the return to `Mergeable`, idempotent
+  across restarts.
+- **React to merge conflicts cleared** (slice 0015). The second deterministic rule. When a
+  pull request transitions from `Conflicting` back to `Mergeable`, the reactor posts one
+  marker-carrying comment, idempotent the same way slice 0014's is.
+- **React to all review threads resolved** (slice 0014, ADR-0013). M2's first rule and the
+  project's first write to the provider. When the durable store records that a pull
+  request's unresolved review-thread count has transitioned from non-zero to zero, the
+  reactor posts one comment carrying `<!-- contributron-rule:threads-cleared -->`,
+  idempotent across restarts by scanning existing comments. Tokens come from
+  `--token-path` or `CONTRIBUTRON_TOKEN` only; `--token <literal>` is refused because
+  shells log argv.
+- **Polling loop, scheduler and reconciliation** (slice 0011, ADR-0012). `contributron
+  watch` observes without being asked. One or more pull requests are polled on a per-
+  target cadence (`--interval-secs`, default 60) with deterministic jitter and exponential
+  backoff on error. Each tick writes to the store if the content changed, reports `fresh`
+  or `unchanged` on stdout, and keeps running until SIGINT.
+- **Durable event store with deduplication** (slice 0009, ADR-0010). Observations outlive
+  the process that produced them. SQLite keyed by the content digest from ADR-0008: two
+  writes of the same unchanged state leave one row, a process restart loses nothing, and
+  `contributron record` and `contributron list` are the write and read entry points.
 - **Observation of pull requests and review threads** (slice 0007). A recorded GitHub
   payload normalizes into a domain observation carrying the pull request's number, title,
   draft state, author and review threads with their resolution state, and

@@ -64,16 +64,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   `@isonimus/stele` like the `build-index` escaping bug, since the installed `package.json`
   template still carries the bogus argument and the script should print usage rather than
   letting git fail. Close this line by re-vendoring once released (stele:ADR-0019).
-- [bug] The two hand-maintained live docs stopped being maintained. `CHANGELOG.md` says it
-  is "kept by hand, in the same commit as the change it describes" and its newest entry is
-  slice 0007; `README.md`'s Status section stops at slice 0014 and still reads "now writes one
-  comment deterministically". Slices 0009, 0011, 0015, 0016, 0017, 0019, 0020, 0021, 0022 and
-  0025 are absent from one or both. Found on 2026-11-25 during the slice 0025 wrap-up. This is
-  the live-doc contract in CLAUDE.md section 1 failing exactly the way it fails: the entry is
-  written last and the commit lands without it. Close this line by writing the missing entries
-  in one pass, and consider whether the Status section should state the current milestone and
-  link the slices rather than narrate each one, since a narrated status is a second tracker by
-  another name (ADR-0006).
 - [audit] Confirm stele rule R11 (every scripts/*-verify.mjs wired into package.json)
   behaves correctly once package.json exists; the install predates it.
 
