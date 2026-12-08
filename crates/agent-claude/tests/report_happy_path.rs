@@ -62,8 +62,7 @@ fn a_successful_invocation_produces_a_report_the_operator_can_read() {
             ),
         ],
     );
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -93,10 +92,7 @@ fn a_successful_invocation_produces_a_report_the_operator_can_read() {
     assert_eq!(stored.attempt, task_row.attempt());
     assert_eq!(stored.auth_mode, AuthMode::ApiKey);
     assert_eq!(stored.result_text, "ok");
-    assert_eq!(
-        stored.session_id,
-        "a3b7f0e2-1c4d-4e8f-9a2b-5c7d8e9f0a1b"
-    );
+    assert_eq!(stored.session_id, "a3b7f0e2-1c4d-4e8f-9a2b-5c7d8e9f0a1b");
     assert_eq!(stored.num_turns, 1);
     assert_eq!(stored.duration_ms, 2847);
     assert_eq!(stored.cost_micros_usd, 418_770);

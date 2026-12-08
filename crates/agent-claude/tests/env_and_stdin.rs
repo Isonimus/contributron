@@ -38,15 +38,17 @@ fn the_controlled_env_is_an_allow_list_not_an_inheritance() {
     // the adapter's allow-list, so if the child reports it the env has leaked. Using a
     // cargo-provided variable avoids a `std::env::set_var` call, which edition 2024
     // marks `unsafe` and the workspace's `unsafe_code = forbid` refuses.
-    assert!(std::env::var_os("CARGO_PKG_NAME").is_some(), "cargo sets this");
+    assert!(
+        std::env::var_os("CARGO_PKG_NAME").is_some(),
+        "cargo sets this"
+    );
 
     let mut task_row = task(&fixture.repo, "env", "report env");
     fixture.store.write_task(&task_row).expect("row");
 
     let invocation = adapter.invocation(&task_row);
     let env = merge_env(&invocation.env, &[("FAKE_CLAUDE_MODE", "echo-env")]);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -125,8 +127,7 @@ fn the_prompt_is_delivered_on_stdin_not_on_argv() {
 
     let invocation = adapter.invocation(&task_row);
     let env = merge_env(&invocation.env, &[("FAKE_CLAUDE_MODE", "echo-stdin")]);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,

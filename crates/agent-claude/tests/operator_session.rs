@@ -57,9 +57,11 @@ fn operator_session_dispatch_reaches_its_credentials() {
         "OperatorSession must pass --settings"
     );
 
-    let env = merge_env(&invocation.env, &[("FAKE_CLAUDE_MODE", "credentials-check")]);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let env = merge_env(
+        &invocation.env,
+        &[("FAKE_CLAUDE_MODE", "credentials-check")],
+    );
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -116,8 +118,7 @@ fn inline_settings_override_operator_settings() {
 
     let invocation = adapter.invocation(&task_row);
     let env = merge_env(&invocation.env, &[("FAKE_CLAUDE_MODE", "echo-settings")]);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
