@@ -1104,9 +1104,6 @@ impl EventStore {
     ///
     /// Returns [`StoreError`] on a SQLite error or a row whose columns the current build
     /// cannot read.
-    // `similar_names`: the `u_*_i` locals mirror the schema's column names and are only
-    // in scope for the one decode.
-    #[allow(clippy::similar_names)]
     pub fn latest_report_for_task(
         &self,
         task_id: &TaskId,
@@ -1122,96 +1119,115 @@ impl EventStore {
               LIMIT 1",
         )?;
         let row = statement
+            .query_row(
+                params![self.owner.as_str(), task_id.as_str()],
+                extract_report_columns,
+            )
+            .optional()?;
+        row.map(decode_report).transpose()
+    }
+
+    /// The latest-attempt report for every task under this store's owner that has at
+    /// least one report row, paired with the current `tasks` row for the same task id.
+    ///
+    /// Slice 0032's list surface. Ordered by `task_id` ascending to match
+    /// [`Self::list_tasks`] and so stdout is stable across runs. Owner-scoped on both
+    /// sides of the join (invariant 7); a report whose attempt predates the current
+    /// `tasks.attempt` is still returned, because the operator's question is "what did
+    /// the agent say", and the historical report is the answer even when a retry is in
+    /// flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a row whose columns the current
+    /// build cannot read.
+    pub fn list_latest_reports(&self) -> Result<Vec<(Task, AgentReport)>, StoreError> {
+        // Build a `t.`-qualified column list from `TASK_COLUMNS` to disambiguate the two
+        // `task_id`/`owner_user` columns the join brings into scope.
+        let task_select = TASK_COLUMNS
+            .split(',')
+            .map(|c| format!("t.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {task_select},
+                    r.task_id, r.attempt, r.result_text, r.session_id, r.num_turns,
+                    r.duration_ms, r.cost_micros_usd, r.usage_input, r.usage_output,
+                    r.usage_cache_read, r.usage_cache_create, r.permission_denials,
+                    r.stop_reason, r.auth_mode, r.raw_envelope
+               FROM reports r
+               JOIN tasks t ON t.owner_user = r.owner_user AND t.task_id = r.task_id
+              WHERE r.owner_user = ?1
+                AND r.attempt = (SELECT MAX(attempt) FROM reports r2
+                                  WHERE r2.owner_user = r.owner_user
+                                    AND r2.task_id = r.task_id)
+              ORDER BY r.task_id ASC"
+        ))?;
+        let rows = statement
+            .query_map(params![self.owner.as_str()], |row| {
+                let task_columns = extract_task_columns(row)?;
+                let report_columns = extract_report_columns_offset(row, 18)?;
+                Ok((task_columns, report_columns))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(task_cols, report_cols)| {
+                let task = decode_task(task_cols)?;
+                let report = decode_report(report_cols)?;
+                Ok((task, report))
+            })
+            .collect()
+    }
+
+    /// Latest-attempt report and current task row for a single `task_id`, joined under
+    /// the same contract as [`Self::list_latest_reports`].
+    ///
+    /// Slice 0032's `--task-id` surface. Shares the join with the list path so the two
+    /// cannot disagree: an orphan report (a report row with no matching task row) is
+    /// invisible to both, and a concurrent slice-0031 writer cannot leave the two reads
+    /// out of sync the way separate `latest_report_for_task` + `read_task` calls would.
+    /// The 2026-12-08 adversarial review of slice 0032 flagged both.
+    ///
+    /// Owner-scoped; a different owner's row for the same `task_id` is not returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a row whose columns the current
+    /// build cannot read.
+    pub fn latest_report_with_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<(Task, AgentReport)>, StoreError> {
+        let task_select = TASK_COLUMNS
+            .split(',')
+            .map(|c| format!("t.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {task_select},
+                    r.task_id, r.attempt, r.result_text, r.session_id, r.num_turns,
+                    r.duration_ms, r.cost_micros_usd, r.usage_input, r.usage_output,
+                    r.usage_cache_read, r.usage_cache_create, r.permission_denials,
+                    r.stop_reason, r.auth_mode, r.raw_envelope
+               FROM reports r
+               JOIN tasks t ON t.owner_user = r.owner_user AND t.task_id = r.task_id
+              WHERE r.owner_user = ?1 AND r.task_id = ?2
+                AND r.attempt = (SELECT MAX(attempt) FROM reports r2
+                                  WHERE r2.owner_user = r.owner_user
+                                    AND r2.task_id = r.task_id)"
+        ))?;
+        let row = statement
             .query_row(params![self.owner.as_str(), task_id.as_str()], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, i64>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, String>(12)?,
-                    row.get::<_, String>(13)?,
-                    row.get::<_, String>(14)?,
+                    extract_task_columns(row)?,
+                    extract_report_columns_offset(row, 18)?,
                 ))
             })
             .optional()?;
-        let Some((
-            task_id_s,
-            attempt_i,
-            result_text,
-            session_id,
-            num_turns_i,
-            duration_i,
-            cost_i,
-            u_in_i,
-            u_out_i,
-            u_cr_i,
-            u_cc_i,
-            denials_json,
-            stop_reason,
-            auth_mode_s,
-            raw_envelope,
-        )) = row
-        else {
+        let Some((task_cols, report_cols)) = row else {
             return Ok(None);
         };
-
-        let task_id = TaskId::from_stored(task_id_s).map_err(StoredTaskError::from)?;
-        let attempt = decode_attempt(attempt_i)?;
-        let num_turns = u32::try_from(num_turns_i).map_err(|_| StoreError::OutOfRange {
-            what: "num_turns",
-            value: u64::try_from(num_turns_i).unwrap_or(0),
-        })?;
-        let duration_ms = u64::try_from(duration_i).map_err(|_| StoreError::OutOfRange {
-            what: "duration_ms",
-            value: u64::try_from(duration_i).unwrap_or(0),
-        })?;
-        let cost_micros_usd = u64::try_from(cost_i).map_err(|_| StoreError::OutOfRange {
-            what: "cost_micros_usd",
-            value: u64::try_from(cost_i).unwrap_or(0),
-        })?;
-        let usage = TokenUsage {
-            input: u64::try_from(u_in_i).map_err(|_| StoreError::OutOfRange {
-                what: "usage_input",
-                value: u64::try_from(u_in_i).unwrap_or(0),
-            })?,
-            output: u64::try_from(u_out_i).map_err(|_| StoreError::OutOfRange {
-                what: "usage_output",
-                value: u64::try_from(u_out_i).unwrap_or(0),
-            })?,
-            cache_read: u64::try_from(u_cr_i).map_err(|_| StoreError::OutOfRange {
-                what: "usage_cache_read",
-                value: u64::try_from(u_cr_i).unwrap_or(0),
-            })?,
-            cache_creation: u64::try_from(u_cc_i).map_err(|_| StoreError::OutOfRange {
-                what: "usage_cache_create",
-                value: u64::try_from(u_cc_i).unwrap_or(0),
-            })?,
-        };
-        let permission_denials: Vec<String> = serde_json::from_str(&denials_json)?;
-        let auth_mode = AuthMode::from_stored(&auth_mode_s)?;
-
-        Ok(Some(AgentReport {
-            task_id,
-            attempt,
-            auth_mode,
-            result_text,
-            session_id,
-            num_turns,
-            duration_ms,
-            cost_micros_usd,
-            usage,
-            permission_denials,
-            stop_reason,
-            raw_envelope,
-        }))
+        Ok(Some((decode_task(task_cols)?, decode_report(report_cols)?)))
     }
 
     /// The recorded transitions of one task, in the order they were applied.
@@ -1530,6 +1546,128 @@ struct StoredTaskColumns {
     worker_pid: Option<i64>,
     worker_start_time: Option<i64>,
     worker_boot_id: Option<String>,
+}
+
+/// The fifteen columns one `reports` row decodes from, in their stored order.
+type StoredReportColumns = (
+    String, // 0 task_id
+    i64,    // 1 attempt
+    String, // 2 result_text
+    String, // 3 session_id
+    i64,    // 4 num_turns
+    i64,    // 5 duration_ms
+    i64,    // 6 cost_micros_usd
+    i64,    // 7 usage_input
+    i64,    // 8 usage_output
+    i64,    // 9 usage_cache_read
+    i64,    // 10 usage_cache_create
+    String, // 11 permission_denials (JSON)
+    String, // 12 stop_reason
+    String, // 13 auth_mode
+    String, // 14 raw_envelope
+);
+
+fn extract_report_columns(row: &Row<'_>) -> rusqlite::Result<StoredReportColumns> {
+    extract_report_columns_offset(row, 0)
+}
+
+fn extract_report_columns_offset(
+    row: &Row<'_>,
+    base: usize,
+) -> rusqlite::Result<StoredReportColumns> {
+    // `saturating_add` keeps clippy's `arithmetic_side_effects` happy; the caller only
+    // ever passes a small literal base and these offsets fit in any real column index.
+    let at = |offset: usize| base.saturating_add(offset);
+    Ok((
+        row.get(at(0))?,
+        row.get(at(1))?,
+        row.get(at(2))?,
+        row.get(at(3))?,
+        row.get(at(4))?,
+        row.get(at(5))?,
+        row.get(at(6))?,
+        row.get(at(7))?,
+        row.get(at(8))?,
+        row.get(at(9))?,
+        row.get(at(10))?,
+        row.get(at(11))?,
+        row.get(at(12))?,
+        row.get(at(13))?,
+        row.get(at(14))?,
+    ))
+}
+
+// `similar_names`: the `u_*_i` locals mirror the schema's column names and are only
+// in scope for the one decode.
+#[allow(clippy::similar_names)]
+fn decode_report(columns: StoredReportColumns) -> Result<AgentReport, StoreError> {
+    let (
+        task_id_s,
+        attempt_i,
+        result_text,
+        session_id,
+        num_turns_i,
+        duration_i,
+        cost_i,
+        u_in_i,
+        u_out_i,
+        u_cr_i,
+        u_cc_i,
+        denials_json,
+        stop_reason,
+        auth_mode_s,
+        raw_envelope,
+    ) = columns;
+
+    let task_id = TaskId::from_stored(task_id_s).map_err(StoredTaskError::from)?;
+    let attempt = decode_attempt(attempt_i)?;
+    let num_turns = u32::try_from(num_turns_i).map_err(|_| StoreError::OutOfRange {
+        what: "num_turns",
+        value: u64::try_from(num_turns_i).unwrap_or(0),
+    })?;
+    let duration_ms = u64::try_from(duration_i).map_err(|_| StoreError::OutOfRange {
+        what: "duration_ms",
+        value: u64::try_from(duration_i).unwrap_or(0),
+    })?;
+    let cost_micros_usd = u64::try_from(cost_i).map_err(|_| StoreError::OutOfRange {
+        what: "cost_micros_usd",
+        value: u64::try_from(cost_i).unwrap_or(0),
+    })?;
+    let usage = TokenUsage {
+        input: u64::try_from(u_in_i).map_err(|_| StoreError::OutOfRange {
+            what: "usage_input",
+            value: u64::try_from(u_in_i).unwrap_or(0),
+        })?,
+        output: u64::try_from(u_out_i).map_err(|_| StoreError::OutOfRange {
+            what: "usage_output",
+            value: u64::try_from(u_out_i).unwrap_or(0),
+        })?,
+        cache_read: u64::try_from(u_cr_i).map_err(|_| StoreError::OutOfRange {
+            what: "usage_cache_read",
+            value: u64::try_from(u_cr_i).unwrap_or(0),
+        })?,
+        cache_creation: u64::try_from(u_cc_i).map_err(|_| StoreError::OutOfRange {
+            what: "usage_cache_create",
+            value: u64::try_from(u_cc_i).unwrap_or(0),
+        })?,
+    };
+    let permission_denials: Vec<String> = serde_json::from_str(&denials_json)?;
+    let auth_mode = AuthMode::from_stored(&auth_mode_s)?;
+
+    Ok(AgentReport {
+        task_id,
+        attempt,
+        auth_mode,
+        result_text,
+        session_id,
+        num_turns,
+        duration_ms,
+        cost_micros_usd,
+        usage,
+        permission_denials,
+        stop_reason,
+        raw_envelope,
+    })
 }
 
 fn extract_task_columns(row: &Row<'_>) -> rusqlite::Result<StoredTaskColumns> {

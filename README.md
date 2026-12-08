@@ -125,6 +125,30 @@ With `CONTRIBUTRON_TOKEN` set or `--token-path <file>`, watching also runs the d
 reactor: a pull request whose unresolved review threads drop from non-zero to zero earns
 one comment with the marker above, and only one across restarts (slice 0014).
 
+Agent runs persist a normalized report alongside the task. The `reports` subcommand reads
+the store and prints one block per task that has a report, newest-first by task id, with
+everything an operator needs to answer "what did the agent say" (slice 0032). It is a
+read-only surface: no network, no worktree access, no remote mutation.
+
+```console
+$ contributron reports --store ./events.sqlite3
+task 0f7a1dcb3f6a7a27e2b8b2cd8f2f8f6d4bb9e3a1b2c3d4e5f6a7b8c9d0e1f2a3
+  attempt: 1
+  state: reported
+  auth_mode: operator_session
+  stop_reason: end_turn
+  num_turns: 3
+  duration_ms: 12345
+  cost_micros_usd: 1234567
+  usage: input=100 output=200 cache_read=300 cache_create=400
+  permission_denials: (none)
+  session_id: 283ad6c2-e0d6-4245-96b4-8e6001f31301
+  result: an answer the operator reads
+```
+
+`contributron reports --store <path> --task-id <id>` prints just that task, and exits
+non-zero when the id has no report under the local operator.
+
 | What | Where |
 |---|---|
 | Why each choice was made | [`adr/`](adr/), indexed in [`adr/INDEX.md`](adr/INDEX.md) |

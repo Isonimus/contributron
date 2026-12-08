@@ -4,9 +4,10 @@ use anyhow::{Context as _, Result, anyhow};
 use clap::{Parser, Subcommand};
 use contributron_cli::investigate::{self, InvestigateArgs};
 use contributron_cli::token::Source as TokenSource;
-use contributron_cli::{render_state, token};
+use contributron_cli::{render_report_block, render_reports, render_state, token};
 use contributron_domain::actor::{UserId, WorkerId};
 use contributron_domain::pull_request::{AuthorLogin, Label};
+use contributron_domain::task::TaskId;
 use contributron_github::{
     GitHubClient, PullRequestLocator as GhLocator, capture_pull_request, normalize_capture,
 };
@@ -173,6 +174,19 @@ enum Command {
         #[arg(last = true)]
         program_and_args: Vec<OsString>,
     },
+    /// Surface persisted agent reports to the operator (slice 0032, M3 closer).
+    ///
+    /// Read-only: no remote mutation, no worktree access. Prints one block per task
+    /// whose latest attempt has a report row, ordered by task id. With `--task-id`,
+    /// prints only that task's block and exits non-zero if no report exists for it.
+    Reports {
+        /// Path to the SQLite store (slice 0009, ADR-0010).
+        #[arg(long)]
+        store: PathBuf,
+        /// Narrow the output to a single task by its id.
+        #[arg(long = "task-id")]
+        task_id: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -225,6 +239,7 @@ fn main() -> Result<()> {
             operator_home,
             program_and_args,
         ),
+        Command::Reports { store, task_id } => list_reports(&store, task_id.as_deref()),
     }
 }
 
@@ -340,6 +355,27 @@ fn list_from_store(path: &Path) -> Result<()> {
         .with_context(|| format!("reading from the store at {}", path.display()))?;
     print!("{}", render_state(&observations));
     Ok(())
+}
+
+fn list_reports(path: &Path, task_id: Option<&str>) -> Result<()> {
+    let store = EventStore::open(path, UserId::new(LOCAL_USER)?)
+        .with_context(|| format!("opening the store at {}", path.display()))?;
+    if let Some(raw) = task_id {
+        let id = TaskId::from_stored(raw.to_owned())
+            .map_err(|err| anyhow!("--task-id {raw:?} is not a well-formed task id: {err}"))?;
+        let (task, report) = store
+            .latest_report_with_task(&id)
+            .with_context(|| format!("reading reports from the store at {}", path.display()))?
+            .ok_or_else(|| anyhow!("no report for task {}", id.as_str()))?;
+        print!("{}", render_report_block(&task, &report));
+        Ok(())
+    } else {
+        let reports = store
+            .list_latest_reports()
+            .with_context(|| format!("reading reports from the store at {}", path.display()))?;
+        print!("{}", render_reports(&reports));
+        Ok(())
+    }
 }
 
 fn render(capture: &Path) -> Result<()> {
