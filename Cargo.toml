@@ -5,6 +5,7 @@
 # the rule language).
 [workspace]
 members = [
+  "crates/agent-claude",
   "crates/cli",
   "crates/domain",
   "crates/github",

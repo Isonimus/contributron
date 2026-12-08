@@ -127,6 +127,12 @@ impl AttemptWorktrees {
         })
     }
 
+    /// The canonical root all per-attempt worktrees live under.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Where an attempt's worktree lives.
     ///
     /// # Errors

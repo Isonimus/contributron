@@ -7,11 +7,13 @@
 //! `Running` row, which makes it the first on which the startup-reconciliation half of
 //! invariant 12 actually binds.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow};
+use contributron_agent_claude::{AuthConfig, ClaudeAdapter, ClaudeConfig};
 use contributron_domain::actor::{AgentId, Attribution, ExecutingAgent, UserId, WorkerId};
 use contributron_domain::event::PullRequestObservation;
 use contributron_domain::pull_request::PullRequestNumber;
@@ -19,7 +21,7 @@ use contributron_domain::task::{
     Capability, CapabilitySet, RepositoryContext, Task, TaskDescription, TaskLimits, TaskState,
 };
 use contributron_store::EventStore;
-use contributron_worker::execute::{Dispatched, dispatch};
+use contributron_worker::execute::{DispatchConfig, Dispatched, dispatch, dispatch_with_config};
 use contributron_worker::liveness::ProcFs;
 use contributron_worker::reconcile::{ReconciledRepository, reconcile};
 use contributron_worker::worktree::AttemptWorktrees;
@@ -51,14 +53,35 @@ pub struct InvestigateArgs {
     /// store file, which is where an operator expects to find them next to the state the
     /// pass reads.
     pub worktree_root: Option<PathBuf>,
-    /// The absolute program path to spawn.
-    pub program: PathBuf,
+    /// The absolute program path to spawn. Required for the raw dispatch path; unused
+    /// when [`agent_adapter`] is set.
+    ///
+    /// [`agent_adapter`]: Self::agent_adapter
+    pub program: Option<PathBuf>,
     /// Arguments to pass.
     pub args: Vec<OsString>,
     /// The local operator's user id (the store's owner scope).
     pub local_user: String,
     /// The worker id this dispatch runs under.
     pub worker_id: String,
+    /// Which adapter to run the task under. Only `"claude-code"` is understood; `None`
+    /// keeps the raw-program dispatch path (slice 0029) intact.
+    pub agent_adapter: Option<String>,
+    /// Absolute path to the Claude Code CLI. Required when [`agent_adapter`] is
+    /// `"claude-code"`.
+    ///
+    /// [`agent_adapter`]: Self::agent_adapter
+    pub claude_cli_path: Option<PathBuf>,
+    /// Absolute path to a file whose first line is an `ANTHROPIC_API_KEY`. Mutually
+    /// exclusive with [`operator_home`].
+    ///
+    /// [`operator_home`]: Self::operator_home
+    pub anthropic_token_path: Option<PathBuf>,
+    /// Absolute path to the operator's `$HOME`, used for OAuth/paid-plan auth. Mutually
+    /// exclusive with [`anthropic_token_path`].
+    ///
+    /// [`anthropic_token_path`]: Self::anthropic_token_path
+    pub operator_home: Option<PathBuf>,
 }
 
 /// Runs the full command: open, reconcile, queue, dispatch, report.
@@ -166,15 +189,23 @@ pub fn run<W: Write>(args: &InvestigateArgs, out: &mut W) -> Result<RunReport> {
         );
     }
 
-    let dispatched = dispatch(
-        &store,
-        &worktrees,
-        &proc_fs,
-        &mut task,
-        &args.program,
-        &args.args,
-    )
-    .context("dispatching the task")?;
+    let dispatched = match args.agent_adapter.as_deref() {
+        None => {
+            let program = args
+                .program
+                .as_deref()
+                .ok_or_else(|| anyhow!("--agent-adapter is unset, so a program path is required"))?;
+            dispatch(&store, &worktrees, &proc_fs, &mut task, program, &args.args)
+                .context("dispatching the task")?
+        }
+        Some("claude-code") => dispatch_through_claude(args, &store, &worktrees, &proc_fs, &mut task)
+            .context("dispatching the task through the Claude Code adapter")?,
+        Some(other) => {
+            return Err(anyhow!(
+                "unknown --agent-adapter `{other}`; the only supported value is `claude-code`"
+            ));
+        }
+    };
 
     print_dispatch_outcome(&dispatched, out)?;
 
@@ -197,6 +228,71 @@ pub struct RunReport {
     pub task_was_fresh: bool,
     /// The state the task ended in.
     pub terminal_state: TaskState,
+}
+
+/// Configures the Claude adapter and runs the task through it.
+///
+/// Mutually-exclusive flag validation is here rather than on [`InvestigateArgs`] so a
+/// library consumer that passes an invalid combination gets a loud error at run time
+/// rather than a silent fallback; clap will refuse the combination at parse time too, so
+/// the duplication costs nothing at a real CLI invocation.
+fn dispatch_through_claude(
+    args: &InvestigateArgs,
+    store: &EventStore,
+    worktrees: &AttemptWorktrees,
+    proc_fs: &ProcFs,
+    task: &mut Task,
+) -> Result<Dispatched> {
+    let claude_path = args
+        .claude_cli_path
+        .clone()
+        .ok_or_else(|| anyhow!("--agent-adapter=claude-code needs --claude-cli-path"))?;
+    let auth = match (&args.anthropic_token_path, &args.operator_home) {
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "--anthropic-token-path and --operator-home are mutually exclusive"
+            ));
+        }
+        (None, None) => {
+            return Err(anyhow!(
+                "--agent-adapter=claude-code needs exactly one of --anthropic-token-path \
+                 or --operator-home"
+            ));
+        }
+        (Some(token_path), None) => {
+            let worktree_root = worktrees.root().to_path_buf();
+            let home_scratch = worktree_root.join(".home-scratch");
+            std::fs::create_dir_all(&home_scratch)
+                .with_context(|| format!("creating scratch HOME at {}", home_scratch.display()))?;
+            AuthConfig::ApiKey {
+                token_path: token_path.clone(),
+                home_scratch,
+            }
+        }
+        (None, Some(operator_home)) => AuthConfig::OperatorSession {
+            operator_home: operator_home.clone(),
+        },
+    };
+    let adapter = ClaudeAdapter::configure(ClaudeConfig {
+        claude_path,
+        worktree_root: worktrees.root().to_path_buf(),
+        auth,
+    })
+    .context("configuring the Claude Code adapter")?;
+
+    let invocation = adapter.invocation(task);
+    let parser =
+        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let env: BTreeMap<OsString, OsString> = invocation.env.clone();
+    let config = DispatchConfig {
+        program: &invocation.program,
+        args: &invocation.args,
+        env: &env,
+        stdin: Some(&invocation.stdin),
+        parser: Some(&parser),
+    };
+    dispatch_with_config(store, worktrees, proc_fs, task, &config)
+        .map_err(anyhow::Error::from)
 }
 
 fn print_reconciliation<W: Write>(

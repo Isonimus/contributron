@@ -47,6 +47,10 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the clap-derived subcommand enum is constructed exactly once per invocation"
+)]
 enum Command {
     /// Render observed state from a recorded capture.
     Render {
@@ -146,8 +150,27 @@ enum Command {
         /// the store file.
         #[arg(long = "worktree-root")]
         worktree_root: Option<PathBuf>,
-        /// The absolute program path to spawn, then its arguments.
-        #[arg(last = true, required = true)]
+        /// Which agent adapter to run the task under. Currently only `claude-code` is
+        /// supported. Unset keeps the raw-program dispatch path for test fixtures and
+        /// for an operator who wants to drive a non-Claude binary (slice 0031).
+        #[arg(long = "agent-adapter")]
+        agent_adapter: Option<String>,
+        /// Absolute path to the Claude Code CLI. Required when
+        /// `--agent-adapter=claude-code` is set.
+        #[arg(long = "claude-cli-path")]
+        claude_cli_path: Option<PathBuf>,
+        /// Absolute path to a file whose first line is an `ANTHROPIC_API_KEY`
+        /// (ADR-0013: a token path, never a literal). Mutually exclusive with
+        /// `--operator-home`.
+        #[arg(long = "anthropic-token-path", conflicts_with = "operator_home")]
+        anthropic_token_path: Option<PathBuf>,
+        /// Absolute path to the operator's `$HOME`, for the paid-plan OAuth auth path
+        /// (slice 0031). Mutually exclusive with `--anthropic-token-path`.
+        #[arg(long = "operator-home", conflicts_with = "anthropic_token_path")]
+        operator_home: Option<PathBuf>,
+        /// The absolute program path to spawn, then its arguments. Required when
+        /// `--agent-adapter` is unset; ignored when it is set.
+        #[arg(last = true)]
         program_and_args: Vec<OsString>,
     },
 }
@@ -181,6 +204,10 @@ fn main() -> Result<()> {
             wall_clock_secs,
             max_output_bytes,
             worktree_root,
+            agent_adapter,
+            claude_cli_path,
+            anthropic_token_path,
+            operator_home,
             program_and_args,
         } => run_investigate(
             store,
@@ -192,6 +219,10 @@ fn main() -> Result<()> {
             wall_clock_secs,
             max_output_bytes,
             worktree_root,
+            agent_adapter,
+            claude_cli_path,
+            anthropic_token_path,
+            operator_home,
             program_and_args,
         ),
     }
@@ -208,14 +239,25 @@ fn run_investigate(
     wall_clock_secs: u32,
     max_output_bytes: u64,
     worktree_root: Option<PathBuf>,
+    agent_adapter: Option<String>,
+    claude_cli_path: Option<PathBuf>,
+    anthropic_token_path: Option<PathBuf>,
+    operator_home: Option<PathBuf>,
     program_and_args: Vec<OsString>,
 ) -> Result<()> {
-    let mut iter = program_and_args.into_iter();
-    let program = iter
-        .next()
-        .ok_or_else(|| anyhow!("investigate needs a program after `--`, got none"))?;
-    let program = PathBuf::from(program);
-    let args: Vec<OsString> = iter.collect();
+    let (program, args) = if agent_adapter.is_some() {
+        // The adapter owns the program and argv; a trailing `--` is accepted but ignored
+        // to keep the invocation shape uniform for scripts that always pass it.
+        (None, Vec::new())
+    } else {
+        let mut iter = program_and_args.into_iter();
+        let program = iter
+            .next()
+            .ok_or_else(|| anyhow!("investigate needs a program after `--`, got none"))?;
+        let program = Some(PathBuf::from(program));
+        let args: Vec<OsString> = iter.collect();
+        (program, args)
+    };
 
     let configured = InvestigateArgs {
         store_path,
@@ -233,6 +275,10 @@ fn run_investigate(
         args,
         local_user: LOCAL_USER.to_owned(),
         worker_id: CLI_WORKER.to_owned(),
+        agent_adapter,
+        claude_cli_path,
+        anthropic_token_path,
+        operator_home,
     };
     let mut out = std::io::stdout().lock();
     investigate::run(&configured, &mut out).map(|_| ())

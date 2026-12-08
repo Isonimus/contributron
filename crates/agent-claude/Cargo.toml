@@ -1,0 +1,41 @@
+[package]
+name = "contributron-agent-claude"
+version = "0.0.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+# The adapter that turns a `Task` into a Claude Code CLI invocation and the CLI's JSON
+# envelope into a provider-neutral `AgentReport`. Keeps HTTP out of this workspace: the
+# CLI does the talking (slice 0031).
+[dependencies]
+contributron-domain = { workspace = true }
+contributron-worker = { workspace = true }
+contributron-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+contributron-store = { workspace = true }
+nix = { workspace = true }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
+
+# Fake Claude CLIs used by the integration tests. Each is a thin stand-in that produces
+# the exact envelope or exit shape a scenario needs; building them as proper `[[bin]]`
+# targets lets Cargo hand their absolute paths to the tests via the `CARGO_BIN_EXE_<name>`
+# env variable, which keeps standing invariant 12's "absolute program path" without any
+# path juggling in the tests themselves.
+[[bin]]
+name = "fake-claude-cli"
+path = "bin/fake_claude_cli.rs"
+test = false
+bench = false
+doc = false
+
+[lints]
+workspace = true

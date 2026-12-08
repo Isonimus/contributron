@@ -541,6 +541,21 @@ pub enum FailureReason {
         /// engine; the operator reads it.
         message: String,
     },
+    /// The child exited zero but its stdout did not parse as the adapter's expected
+    /// envelope shape. The dispatch cannot record a report because there is no report
+    /// to record, so the outcome is `Failed` rather than `Reported` (slice 0031).
+    /// The raw stdout still travels back to the caller inside `Dispatched::stdout`.
+    ReportParseFailed {
+        /// What the parser said: the missing field, the position that failed to parse,
+        /// or the first bytes that were not JSON. Opaque to the engine; the operator
+        /// reads it to decide whether the CLI changed its output or the dispatch hit a
+        /// different binary.
+        message: String,
+        /// The first few bytes of the raw stdout, so a debugger does not have to open
+        /// the raw-envelope column to see what arrived. Capped at a small constant
+        /// because a row is not the place to carry a megabyte of chatter.
+        raw_preview: String,
+    },
 }
 
 /// Which declared limit an attempt breached.

@@ -9,4 +9,5 @@ pub mod actor;
 pub mod digest;
 pub mod event;
 pub mod pull_request;
+pub mod report;
 pub mod task;

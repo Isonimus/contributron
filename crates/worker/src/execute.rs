@@ -13,7 +13,8 @@
 //! before the spawn, so a death between any two steps is recovered rather than silently
 //! leaving a locked worktree or an orphan child.
 
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use contributron_domain::task::{BreachedLimit, Capability, FailureReason, Task, TaskState};
+use contributron_domain::report::AgentReport;
+use contributron_domain::task::{
+    Attempt, BreachedLimit, Capability, FailureReason, Task, TaskId, TaskState,
+};
 use contributron_store::{EventStore, StoreError};
 
 use crate::liveness::{LivenessError, ProcFs};
@@ -140,8 +144,101 @@ fn describe_run_error(error: &DispatchError) -> String {
     }
 }
 
+/// What the adapter's envelope parser returns (slice 0031).
+///
+/// A total enum rather than a `Result`: the parser is handed the child's stdout and asked
+/// "did this produce a report or not"; both branches are expected outcomes and shape the
+/// terminal state the dispatch records.
+#[derive(Debug)]
+pub enum ParseOutcome {
+    /// The envelope parsed into a report. The dispatch writes the report and transitions
+    /// the task to [`TaskState::Reported`] in one transaction.
+    Reported(AgentReport),
+    /// The envelope did not parse. The dispatch transitions the task to
+    /// [`TaskState::Failed`] carrying [`FailureReason::ReportParseFailed`]; no report row
+    /// is written. The raw stdout still travels back to the caller.
+    ParseFailure(ParseFailure),
+}
+
+/// Why the adapter could not parse a child's stdout into a report.
+///
+/// The message names the missing field or the first bytes that would not parse; the
+/// preview holds the first few hundred bytes of the raw stdout so a debugger does not
+/// have to re-read the raw-envelope column that was never written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseFailure {
+    /// A short description of the parse failure, opaque to the engine.
+    pub message: String,
+    /// The first few hundred bytes of the raw stdout, UTF-8-safe. Produced by
+    /// [`contributron_domain::report::preview_raw`].
+    pub raw_preview: String,
+}
+
+/// The parser type dispatch calls on a clean child exit. Takes the stdout bytes, the task
+/// id and the attempt; returns either a complete report or a parse failure.
+///
+/// A plain function type rather than a trait: the only implementation is the Claude
+/// adapter's, and a trait would add a dyn lifetime juggle for one caller.
+pub type EnvelopeParser<'a> = dyn Fn(&[u8], &TaskId, Attempt) -> ParseOutcome + 'a;
+
+/// The additional knobs `dispatch_with_config` understands on top of the slice 0029
+/// baseline.
+///
+/// All three fields default to the slice 0029 behaviour ([`DispatchConfig::new`]): empty
+/// env, no stdin, no parser. [`dispatch`] constructs that default and so stays identical
+/// to its slice 0029 signature and semantics. A caller that wants an authenticated
+/// agent run (slice 0031) fills in the fields it needs.
+pub struct DispatchConfig<'a> {
+    /// The absolute program path to spawn.
+    pub program: &'a Path,
+    /// Arguments passed on the child's argv.
+    pub args: &'a [OsString],
+    /// The child's environment, as an allow-list. An empty map reproduces slice 0029's
+    /// "no inherited path" invariant. A populated map is the controlled env slice 0031's
+    /// adapter supplies.
+    pub env: &'a BTreeMap<OsString, OsString>,
+    /// Bytes to write to the child's stdin before the readers are joined. `None` keeps
+    /// the slice 0029 behaviour of giving the child no stdin at all. `Some(bytes)`
+    /// writes once and closes.
+    pub stdin: Option<&'a [u8]>,
+    /// If set, called on a clean child exit (zero exit code, no limit breach) to turn
+    /// stdout into a report or a parse failure. Unset reproduces slice 0029's "a clean
+    /// exit is [`TaskState::Reported`]" behaviour without a report row.
+    pub parser: Option<&'a EnvelopeParser<'a>>,
+}
+
+impl std::fmt::Debug for DispatchConfig<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchConfig")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_names", &self.env.keys().collect::<Vec<_>>())
+            .field("stdin_bytes", &self.stdin.map(<[u8]>::len))
+            .field("has_parser", &self.parser.is_some())
+            .finish()
+    }
+}
+
+impl<'a> DispatchConfig<'a> {
+    /// A config matching slice 0029's defaults: empty env, no stdin, no parser.
+    #[must_use]
+    pub fn new(program: &'a Path, args: &'a [OsString], env: &'a BTreeMap<OsString, OsString>) -> Self {
+        Self {
+            program,
+            args,
+            env,
+            stdin: None,
+            parser: None,
+        }
+    }
+}
+
 /// Dispatches `task` under `program` with `args`, writing every transition through the
-/// store.
+/// store (slice 0029).
+///
+/// This is the backward-compatible entry point: empty env, no stdin, no parser, so a
+/// clean exit is [`TaskState::Reported`] without a report row. Slice 0031's adapter path
+/// calls [`dispatch_with_config`] directly.
 ///
 /// The caller passes `task` in as a mutable task that is `Queued`. On a successful return,
 /// `task` is in a terminal state (`Reported` or `Failed`), and `Dispatched::terminal_state`
@@ -163,6 +260,38 @@ pub fn dispatch(
     program: &Path,
     args: &[OsString],
 ) -> Result<Dispatched, DispatchError> {
+    let env = BTreeMap::new();
+    let config = DispatchConfig::new(program, args, &env);
+    dispatch_with_config(store, worktrees, proc_fs, task, &config)
+}
+
+/// Dispatches `task` under `config`, supporting a controlled environment, an optional
+/// stdin payload, and an optional envelope parser (slice 0031).
+///
+/// The split between this and [`dispatch`] exists only so slice 0029's call-sites and
+/// tests keep the shorter signature; every argument a call-site here gives is one a
+/// slice 0029 caller does not need, and defaulting them with an inline struct keeps the
+/// old shape honest.
+///
+/// # Errors
+///
+/// Returns [`DispatchError`] if any step before the child's terminal state can be recorded
+/// fails. A `Failed` state is not an error here; it is a successful dispatch whose child
+/// did not succeed.
+// The six-step forward path (capability check, stored-row re-read, clear stale claim,
+// claim, Running write, run child, release claim, terminal write) plus the clean-exit
+// parser branch (slice 0031) are the shape; splitting them would scatter the ordering
+// ADR-0028 declares across functions that would each need the same commentary.
+#[allow(clippy::too_many_lines)]
+pub fn dispatch_with_config(
+    store: &EventStore,
+    worktrees: &AttemptWorktrees,
+    proc_fs: &ProcFs,
+    task: &mut Task,
+    config: &DispatchConfig<'_>,
+) -> Result<Dispatched, DispatchError> {
+    let program = config.program;
+    let args = config.args;
     if !task.capabilities().contains(Capability::ReadWorktree) {
         return Err(DispatchError::MissingCapability {
             capability: Capability::ReadWorktree,
@@ -235,6 +364,8 @@ pub fn dispatch(
         claim.path(),
         program,
         args,
+        config.env,
+        config.stdin,
         task.limits().wall_clock(),
         task.limits().max_output_bytes(),
     ) {
@@ -271,13 +402,64 @@ pub fn dispatch(
     // state first would reintroduce it on the success path.
     worktrees.release(task.id(), task.attempt())?;
 
-    let terminal_state = run_outcome.terminal_state();
+    let ChildOutcome { reason, stdout } = run_outcome;
+
+    // The clean-exit-with-parser branch (slice 0031) is the only shape that writes a
+    // report row and is the one case where the terminal transition does not go through
+    // `transition_task` directly: it goes through `write_report_and_transition_to_reported`,
+    // which is the single-writer-safe compound that inserts the report in the same
+    // transaction. Every other shape stays on slice 0029's baseline.
+    if let (ChildReason::Clean, Some(parser)) = (&reason, config.parser) {
+        let outcome = parser(&stdout, task.id(), task.attempt());
+        match outcome {
+            ParseOutcome::Reported(report) => {
+                store.write_report_and_transition_to_reported(task, &report)?;
+                return Ok(Dispatched {
+                    terminal_state: TaskState::Reported,
+                    stdout,
+                });
+            }
+            ParseOutcome::ParseFailure(failure) => {
+                let terminal = TaskState::Failed {
+                    reason: FailureReason::ReportParseFailed {
+                        message: failure.message,
+                        raw_preview: failure.raw_preview,
+                    },
+                };
+                store.transition_task(task, terminal.clone())?;
+                return Ok(Dispatched {
+                    terminal_state: terminal,
+                    stdout,
+                });
+            }
+        }
+    }
+
+    let terminal_state = terminal_state_for(&reason);
     store.transition_task(task, terminal_state.clone())?;
 
     Ok(Dispatched {
         terminal_state,
-        stdout: run_outcome.stdout,
+        stdout,
     })
+}
+
+/// Maps a [`ChildReason`] to the [`TaskState`] slice 0029 records for it. Pulled out of
+/// [`ChildOutcome::terminal_state`] so the clean-exit-with-parser branch (slice 0031)
+/// can reach the same mapping without moving its [`ChildOutcome::stdout`] to an empty.
+fn terminal_state_for(reason: &ChildReason) -> TaskState {
+    match reason {
+        ChildReason::Clean => TaskState::Reported,
+        ChildReason::ExitCode(code) => TaskState::Failed {
+            reason: FailureReason::ExitCode { code: *code },
+        },
+        ChildReason::Signal(signal) => TaskState::Failed {
+            reason: FailureReason::Signal { signal: *signal },
+        },
+        ChildReason::Breached(limit) => TaskState::Failed {
+            reason: FailureReason::LimitBreached { limit: *limit },
+        },
+    }
 }
 
 /// How the child's run ended, without yet mapping to a [`TaskState`].
@@ -297,23 +479,6 @@ enum ChildReason {
     Breached(BreachedLimit),
 }
 
-impl ChildOutcome {
-    fn terminal_state(&self) -> TaskState {
-        match &self.reason {
-            ChildReason::Clean => TaskState::Reported,
-            ChildReason::ExitCode(code) => TaskState::Failed {
-                reason: FailureReason::ExitCode { code: *code },
-            },
-            ChildReason::Signal(signal) => TaskState::Failed {
-                reason: FailureReason::Signal { signal: *signal },
-            },
-            ChildReason::Breached(limit) => TaskState::Failed {
-                reason: FailureReason::LimitBreached { limit: *limit },
-            },
-        }
-    }
-}
-
 /// Runs the child under its limits and returns what the main thread observed.
 ///
 /// The precedence is declared rather than incidental: a child that breached both limits is
@@ -324,6 +489,8 @@ fn run_child(
     working_directory: &Path,
     program: &Path,
     args: &[OsString],
+    env: &BTreeMap<OsString, OsString>,
+    stdin_payload: Option<&[u8]>,
     wall_clock: Duration,
     max_output_bytes: u64,
 ) -> Result<ChildOutcome, DispatchError> {
@@ -331,8 +498,19 @@ fn run_child(
     command
         .args(args)
         .current_dir(working_directory)
-        .env_clear()
-        .stdin(Stdio::null())
+        // `env_clear` first, then set exactly the names the allow-list carries. An empty
+        // map collapses this to slice 0029's "no inherited path" behaviour by
+        // construction; a populated map is the only thing that differs (slice 0031).
+        .env_clear();
+    for (key, value) in env {
+        command.env::<&OsStr, &OsStr>(key.as_ref(), value.as_ref());
+    }
+    command
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         // stderr is discarded rather than piped. If it were piped and never drained, a
         // chatty child filling that pipe's buffer would block in `write`, and the only
@@ -353,6 +531,27 @@ fn run_child(
     let mut child = command
         .spawn()
         .map_err(|source| DispatchError::Spawn { source })?;
+
+    // Stdin writer thread. A child that refuses to read its stdin cannot stall the
+    // dispatch past the wall-clock limit: when the main thread signals the process group
+    // on the deadline, the write-end closes and the writer thread sees `BrokenPipe`,
+    // which it reports as a `ReadFailed`-shaped error (the single "child plumbing
+    // failed" channel this function uses). A panic in the writer is treated the same
+    // way as a reader panic, which is the invariant-3 rule slice 0029's finding 5
+    // established.
+    let writer_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+    let writer: Option<JoinHandle<()>> = if let Some(bytes) = stdin_payload {
+        let stdin = child.stdin.take().ok_or_else(|| DispatchError::Spawn {
+            source: io::Error::other("child stdin handle was not captured"),
+        })?;
+        let writer_error = Arc::clone(&writer_error);
+        let payload = bytes.to_vec();
+        Some(thread::spawn(move || {
+            feed_stdin(stdin, &payload, &writer_error);
+        }))
+    } else {
+        None
+    };
 
     // Reading on a thread, not inline. An inline reader would wait on the pipe while
     // the main thread polls `try_wait`, and a child that filled its output pipe and
@@ -396,6 +595,11 @@ fn run_child(
     // Flagged by the 2026-11-26 adversarial review and kept as defence in depth, even
     // though the reviewer could not construct a trigger.
     let reader_panicked = reader.join().is_err();
+    // Join the writer after the reader (if any). By now the child has been signalled and
+    // reaped by `kill_and_reap` or `kill_group`, so the child's stdin write-end is
+    // closed and the writer either finished or saw `BrokenPipe`. Either way `join` does
+    // not block.
+    let writer_panicked = writer.is_some_and(|handle| handle.join().is_err());
 
     if let Some(error) = reader_error.lock().map_or(None, |mut guard| guard.take()) {
         return Err(DispatchError::ReadFailed { source: error });
@@ -403,6 +607,20 @@ fn run_child(
     if reader_panicked {
         return Err(DispatchError::ReadFailed {
             source: io::Error::other("the stdout reader thread panicked"),
+        });
+    }
+    if let Some(error) = writer_error.lock().map_or(None, |mut guard| guard.take()) {
+        // A write that failed because the child closed its stdin before we finished is
+        // not a plumbing failure of ours (a `claude -p` that exits early for an auth
+        // error is the common case); surface it as a `BrokenPipe` reader failure only
+        // if it was not a broken pipe.
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            return Err(DispatchError::ReadFailed { source: error });
+        }
+    }
+    if writer_panicked {
+        return Err(DispatchError::ReadFailed {
+            source: io::Error::other("the stdin writer thread panicked"),
         });
     }
 
@@ -428,6 +646,26 @@ fn run_child(
 /// To decide "exactly at the cap" against "over the cap" the function reads one more byte
 /// after the cap and sets `cap_reached`. The extra byte is counted but not stored, so the
 /// returned buffer is still bounded by `max`.
+/// Writes `payload` to the child's stdin pipe and closes it. A broken-pipe outcome is
+/// recorded like any other io error; the caller tolerates `BrokenPipe` because an agent
+/// that exits before reading is a legitimate shape (auth failed, bad flag), while
+/// anything else indicates a plumbing failure we do want to fail loudly on.
+fn feed_stdin(
+    mut stdin: impl io::Write + Send + 'static,
+    payload: &[u8],
+    writer_error: &Mutex<Option<io::Error>>,
+) {
+    if let Err(error) = stdin.write_all(payload)
+        && let Ok(mut slot) = writer_error.lock()
+    {
+        *slot = Some(error);
+    }
+    // Explicit drop closes the pipe, delivering EOF to the child even if the child
+    // stops reading mid-write (we have already written what we could and recorded the
+    // error).
+    drop(stdin);
+}
+
 fn drain_stdout(
     mut stdout: impl io::Read,
     buffer: &Mutex<Vec<u8>>,

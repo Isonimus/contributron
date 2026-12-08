@@ -298,11 +298,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "contributron-agent-claude"
+version = "0.0.0"
+dependencies = [
+ "contributron-domain",
+ "contributron-store",
+ "contributron-worker",
+ "nix",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "contributron-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "contributron-agent-claude",
  "contributron-domain",
  "contributron-github",
  "contributron-poll",

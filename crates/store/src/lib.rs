@@ -17,6 +17,7 @@ use contributron_domain::event::{CanonicalEncodingError, EventId, PullRequestObs
 use contributron_domain::pull_request::{
     InvalidPullRequestNumber, ObservedPullRequest, PullRequestNumber,
 };
+use contributron_domain::report::{AgentReport, AuthMode, TokenUsage, UnknownAuthMode};
 use contributron_domain::task::{
     Attempt, BlankTaskField, CapabilitySet, FailureReason, InvalidTaskLimits,
     InvalidWorkerLiveness, MalformedTaskId, RepositoryContext, Task, TaskDescription, TaskId,
@@ -194,6 +195,38 @@ pub enum StoreError {
         /// The column name whose value was empty.
         column: &'static str,
     },
+    /// A stored `reports` row carried an `auth_mode` value this build does not know.
+    #[error(transparent)]
+    UnknownAuthMode(#[from] UnknownAuthMode),
+    /// A caller asked to persist a report whose identity did not match the task's. The
+    /// mismatch is a programming error (the two values were about to be written into the
+    /// same row); the store refuses rather than silently binding a report to the wrong
+    /// task.
+    #[error(
+        "report identity ({report_task_id}/{report_attempt}) does not match task identity ({task_id}/{task_attempt})"
+    )]
+    ReportTaskMismatch {
+        /// The `task_id` the report carried.
+        report_task_id: String,
+        /// The `attempt` the report carried.
+        report_attempt: u32,
+        /// The `task_id` of the task the caller passed.
+        task_id: String,
+        /// The `attempt` of the task the caller passed.
+        task_attempt: u32,
+    },
+    /// No report row exists for a task the caller expected to have one. Surfaces
+    /// through [`write_report_and_transition_to_reported`] when a write race or a
+    /// corrupted file leaves the row absent after insertion.
+    ///
+    /// [`write_report_and_transition_to_reported`]: EventStore::write_report_and_transition_to_reported
+    #[error("no report row for task {task_id} attempt {attempt}")]
+    NoSuchReport {
+        /// Which task.
+        task_id: String,
+        /// Which attempt.
+        attempt: u32,
+    },
 }
 
 impl From<contributron_domain::actor::EmptyId> for StoreError {
@@ -298,12 +331,42 @@ const TASK_TRANSITIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS task_transitions 
     PRIMARY KEY (owner_user, task_id, attempt, to_state)
 );";
 
+/// Normalized agent reports persisted per successful attempt (slice 0031). The primary key
+/// includes `attempt` because a `Lost` attempt followed by a retry is two dispatches, and
+/// the earlier run may have produced a report before the worker went away; keeping both
+/// rows means a later look at "what did the first attempt say" is answerable from the
+/// store rather than from a log that may not exist.
+///
+/// `permission_denials` is stored as a JSON array of strings in TEXT. `usage_*` and
+/// `cost_micros_usd` are INTEGER columns because they are counts and micros USD rather
+/// than currency: the sum of two rows must equal the two sums added (slice 0031 Design).
+const REPORTS_DDL: &str = "CREATE TABLE IF NOT EXISTS reports (
+    owner_user         TEXT    NOT NULL,
+    task_id            TEXT    NOT NULL,
+    attempt            INTEGER NOT NULL,
+    result_text        TEXT    NOT NULL,
+    session_id         TEXT    NOT NULL,
+    num_turns          INTEGER NOT NULL,
+    duration_ms        INTEGER NOT NULL,
+    cost_micros_usd    INTEGER NOT NULL,
+    usage_input        INTEGER NOT NULL,
+    usage_output       INTEGER NOT NULL,
+    usage_cache_read   INTEGER NOT NULL,
+    usage_cache_create INTEGER NOT NULL,
+    permission_denials TEXT    NOT NULL,
+    stop_reason        TEXT    NOT NULL,
+    auth_mode          TEXT    NOT NULL,
+    raw_envelope       TEXT    NOT NULL,
+    created_at         TEXT    NOT NULL,
+    PRIMARY KEY (owner_user, task_id, attempt)
+);";
+
 /// The schema version recorded in `PRAGMA user_version`. Bumped only when the on-disk shape
 /// of a row or the identity encoding changes in a way that an older build would read as
 /// corrupt. Opening a file whose version does not match is an error, not a silent attempt
 /// at best-effort reading: ADR-0008 already notes that an encoding change invalidates every
 /// stored identity, so the correct response is to refuse and let the operator decide.
-const SCHEMA_USER_VERSION: i32 = 4;
+const SCHEMA_USER_VERSION: i32 = 5;
 
 impl EventStore {
     /// Opens a store at `path`, creating the schema if it does not exist, scoped to `owner`.
@@ -346,26 +409,37 @@ impl EventStore {
                      {REACTIONS_DDL}
                      {TASKS_DDL}
                      {TASK_TRANSITIONS_DDL}
+                     {REPORTS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
             2 => {
-                // Slice 0019 added the `reactions` table and slice 0025 the two task tables.
-                // A v2 file predates both, so it gains all three in one step; every arm here
-                // is additive and leaves existing rows untouched.
+                // Slice 0019 added `reactions`, slice 0025 the two task tables, slice 0031
+                // `reports`. A v2 file predates all of them, so it gains all four in one step;
+                // every arm here is additive and leaves existing rows untouched.
                 connection.execute_batch(&format!(
                     "{REACTIONS_DDL}
                      {TASKS_DDL}
                      {TASK_TRANSITIONS_DDL}
+                     {REPORTS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
             3 => {
-                // Slice 0025 added the task tables; migration from v3 is additive and leaves
-                // `events` and `reactions` rows untouched.
+                // Slice 0025 added the task tables; slice 0031 added `reports`. Migration from
+                // v3 is additive and leaves `events` and `reactions` rows untouched.
                 connection.execute_batch(&format!(
                     "{TASKS_DDL}
                      {TASK_TRANSITIONS_DDL}
+                     {REPORTS_DDL}
+                     PRAGMA user_version = {SCHEMA_USER_VERSION};",
+                ))?;
+            }
+            4 => {
+                // Slice 0031 added `reports`; migration from v4 is additive and leaves
+                // `events`, `reactions` and the two task tables untouched.
+                connection.execute_batch(&format!(
+                    "{REPORTS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
@@ -829,10 +903,36 @@ impl EventStore {
         let from_attempt = task.attempt();
         let mut moved = task.clone();
         moved.transition(to)?;
-        let columns = state_columns(moved.state())?;
         let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
 
         let transaction = self.connection.unchecked_transaction()?;
+        self.cas_and_log_transition(&transaction, &moved, from, from_attempt, &now)?;
+        transaction.commit()?;
+        *task = moved;
+        Ok(())
+    }
+
+    /// The one guarded CAS-on-state-and-attempt that mutates `tasks.state`, plus the
+    /// `task_transitions` insert that logs it. Both writers (the public
+    /// [`Self::transition_task`] and the compound [`Self::write_report_and_transition_to_reported`])
+    /// route through this so the single-writer half of invariant 13 (ADR-0026) is enforced
+    /// by having literally one site holding the UPDATE statement. The script
+    /// `scripts/lint-task-state-writer.mjs` reads the source and counts call-sites, not
+    /// callers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::StaleTaskState`] if the stored row moved under the caller,
+    /// [`StoreError::NoSuchTask`] if no row exists under this owner, or a SQLite error.
+    fn cas_and_log_transition(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        moved: &Task,
+        from: TaskStateKind,
+        from_attempt: Attempt,
+        now: &str,
+    ) -> Result<(), StoreError> {
+        let columns = state_columns(moved.state())?;
         let updated = transaction.execute(
             "UPDATE tasks
                 SET attempt = ?1, state = ?2, failure_reason = ?3,
@@ -891,9 +991,227 @@ impl EventStore {
                 now,
             ],
         )?;
+        Ok(())
+    }
+
+    /// Inserts `report` and transitions `task` to [`TaskState::Reported`] in one SQLite
+    /// transaction (slice 0031).
+    ///
+    /// The two writes share a transaction because the alternative is a window in which a
+    /// crash leaves one but not the other: a `Running` task with a report row is not a
+    /// legal state for reconciliation to recover from, and a `Reported` task with no
+    /// report would be silent data loss of what the agent said. The `tasks` update is the
+    /// same CAS-on-state-and-attempt the single writer uses (invariant 13), so this is
+    /// still exactly one writer of `tasks.state` and `scripts/lint-task-state-writer.mjs`
+    /// has nothing new to flag: it is the same `UPDATE tasks ... SET state` call inlined
+    /// into a transaction with a sibling-table insert.
+    ///
+    /// The report's `task_id` and `attempt` must match the task's; a mismatch is a
+    /// programming error on the caller's side and is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Transition`] if the Running -> Reported edge is illegal for
+    /// the task's current state, [`StoreError::StaleTaskState`] if the stored row moved
+    /// under the caller, [`StoreError::NoSuchTask`] if no row exists under this owner,
+    /// [`StoreError::ReportTaskMismatch`] if the report's `(task_id, attempt)` does not
+    /// match the task's, or a SQLite error.
+    //
+    // `similar_names`: the `u_*_i` locals are typed from the schema's column names and are
+    // only in scope for the one INSERT. `too_many_lines`: the SQL is a 17-column row, and
+    // breaking the function would split a single transaction.
+    #[allow(clippy::similar_names, clippy::too_many_lines)]
+    pub fn write_report_and_transition_to_reported(
+        &self,
+        task: &mut Task,
+        report: &AgentReport,
+    ) -> Result<(), StoreError> {
+        if report.task_id != *task.id() || report.attempt != task.attempt() {
+            return Err(StoreError::ReportTaskMismatch {
+                report_task_id: report.task_id.as_str().to_owned(),
+                report_attempt: report.attempt.get(),
+                task_id: task.id().as_str().to_owned(),
+                task_attempt: task.attempt().get(),
+            });
+        }
+
+        let from = task.state().kind();
+        let from_attempt = task.attempt();
+        let mut moved = task.clone();
+        moved.transition(TaskState::Reported)?;
+        let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
+
+        let denials_json = serde_json::to_string(&report.permission_denials)?;
+
+        let transaction = self.connection.unchecked_transaction()?;
+
+        // The guarded CAS and the transitions log go through the single-writer helper,
+        // so the lint that counts UPDATE-sites sees exactly one.
+        self.cas_and_log_transition(&transaction, &moved, from, from_attempt, &now)?;
+
+        let duration_i = i64_from_u64("duration_ms", report.duration_ms)?;
+        let cost_i = i64_from_u64("cost_micros_usd", report.cost_micros_usd)?;
+        let u_in_i = i64_from_u64("usage_input", report.usage.input)?;
+        let u_out_i = i64_from_u64("usage_output", report.usage.output)?;
+        let u_cr_i = i64_from_u64("usage_cache_read", report.usage.cache_read)?;
+        let u_cc_i = i64_from_u64("usage_cache_create", report.usage.cache_creation)?;
+
+        transaction.execute(
+            "INSERT INTO reports (
+                owner_user, task_id, attempt, result_text, session_id, num_turns,
+                duration_ms, cost_micros_usd, usage_input, usage_output,
+                usage_cache_read, usage_cache_create, permission_denials, stop_reason,
+                auth_mode, raw_envelope, created_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+             )",
+            params![
+                self.owner.as_str(),
+                report.task_id.as_str(),
+                i64::from(report.attempt.get()),
+                report.result_text,
+                report.session_id,
+                i64::from(report.num_turns),
+                duration_i,
+                cost_i,
+                u_in_i,
+                u_out_i,
+                u_cr_i,
+                u_cc_i,
+                denials_json,
+                report.stop_reason,
+                report.auth_mode.as_str(),
+                report.raw_envelope,
+                now,
+            ],
+        )?;
+
         transaction.commit()?;
         *task = moved;
         Ok(())
+    }
+
+    /// The most recent report for a task, by attempt, under this store's owner.
+    ///
+    /// Owner-scoped: a different owner's report for the same `task_id` is not returned,
+    /// which is invariant 7 applied to the reports table (slice 0031 scenario 2).
+    ///
+    /// Returns the highest-attempt row. A `Lost` attempt followed by a retry can leave
+    /// two rows; the latest is what an operator wants when they ask "what did the agent
+    /// say about this task".
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a row whose columns the current build
+    /// cannot read.
+    // `similar_names`: the `u_*_i` locals mirror the schema's column names and are only
+    // in scope for the one decode.
+    #[allow(clippy::similar_names)]
+    pub fn latest_report_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<AgentReport>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT task_id, attempt, result_text, session_id, num_turns, duration_ms,
+                    cost_micros_usd, usage_input, usage_output, usage_cache_read,
+                    usage_cache_create, permission_denials, stop_reason, auth_mode,
+                    raw_envelope
+               FROM reports
+              WHERE owner_user = ?1 AND task_id = ?2
+              ORDER BY attempt DESC
+              LIMIT 1",
+        )?;
+        let row = statement
+            .query_row(params![self.owner.as_str(), task_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                ))
+            })
+            .optional()?;
+        let Some((
+            task_id_s,
+            attempt_i,
+            result_text,
+            session_id,
+            num_turns_i,
+            duration_i,
+            cost_i,
+            u_in_i,
+            u_out_i,
+            u_cr_i,
+            u_cc_i,
+            denials_json,
+            stop_reason,
+            auth_mode_s,
+            raw_envelope,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let task_id = TaskId::from_stored(task_id_s).map_err(StoredTaskError::from)?;
+        let attempt = decode_attempt(attempt_i)?;
+        let num_turns = u32::try_from(num_turns_i).map_err(|_| StoreError::OutOfRange {
+            what: "num_turns",
+            value: u64::try_from(num_turns_i).unwrap_or(0),
+        })?;
+        let duration_ms = u64::try_from(duration_i).map_err(|_| StoreError::OutOfRange {
+            what: "duration_ms",
+            value: u64::try_from(duration_i).unwrap_or(0),
+        })?;
+        let cost_micros_usd = u64::try_from(cost_i).map_err(|_| StoreError::OutOfRange {
+            what: "cost_micros_usd",
+            value: u64::try_from(cost_i).unwrap_or(0),
+        })?;
+        let usage = TokenUsage {
+            input: u64::try_from(u_in_i).map_err(|_| StoreError::OutOfRange {
+                what: "usage_input",
+                value: u64::try_from(u_in_i).unwrap_or(0),
+            })?,
+            output: u64::try_from(u_out_i).map_err(|_| StoreError::OutOfRange {
+                what: "usage_output",
+                value: u64::try_from(u_out_i).unwrap_or(0),
+            })?,
+            cache_read: u64::try_from(u_cr_i).map_err(|_| StoreError::OutOfRange {
+                what: "usage_cache_read",
+                value: u64::try_from(u_cr_i).unwrap_or(0),
+            })?,
+            cache_creation: u64::try_from(u_cc_i).map_err(|_| StoreError::OutOfRange {
+                what: "usage_cache_create",
+                value: u64::try_from(u_cc_i).unwrap_or(0),
+            })?,
+        };
+        let permission_denials: Vec<String> = serde_json::from_str(&denials_json)?;
+        let auth_mode = AuthMode::from_stored(&auth_mode_s)?;
+
+        Ok(Some(AgentReport {
+            task_id,
+            attempt,
+            auth_mode,
+            result_text,
+            session_id,
+            num_turns,
+            duration_ms,
+            cost_micros_usd,
+            usage,
+            permission_denials,
+            stop_reason,
+            raw_envelope,
+        }))
     }
 
     /// The recorded transitions of one task, in the order they were applied.
@@ -1235,6 +1553,11 @@ fn extract_task_columns(row: &Row<'_>) -> rusqlite::Result<StoredTaskColumns> {
         worker_start_time: row.get(16)?,
         worker_boot_id: row.get(17)?,
     })
+}
+
+/// Narrows a `u64` to SQLite's `i64`, naming which field was out of range.
+fn i64_from_u64(what: &'static str, value: u64) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::OutOfRange { what, value })
 }
 
 fn decode_attempt(value: i64) -> Result<Attempt, StoredTaskError> {

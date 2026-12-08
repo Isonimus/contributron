@@ -12,6 +12,7 @@
 
 use std::ffi::OsString;
 use std::io::Cursor;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -138,10 +139,14 @@ fn args_for(
         wall_clock_secs: 30,
         max_output_bytes: 4_096,
         worktree_root,
-        program: PathBuf::from(program),
+        program: Some(PathBuf::from(program)),
         args: argv.iter().map(OsString::from).collect(),
         local_user: "local-operator".to_owned(),
         worker_id: "cli".to_owned(),
+        agent_adapter: None,
+        claude_cli_path: None,
+        anthropic_token_path: None,
+        operator_home: None,
     }
 }
 
@@ -346,4 +351,68 @@ fn a_task_of_another_repository_is_left_alone_by_this_repositorys_pass() {
         .expect("the new task is present");
     assert_eq!(new_task.state().kind(), TaskStateKind::Reported);
     assert_eq!(new_task.attempt(), Attempt::FIRST);
+}
+
+#[test]
+fn the_command_dispatches_through_the_claude_adapter_when_asked() {
+    let tmp = TempDir::new().expect("tmp");
+    let repo = GitRepo::new();
+    let store_path = tmp.path().join("events.sqlite3");
+    {
+        let store = open_store(&store_path);
+        write_observation(&store, "local-operator", 7, "claude-adapter-path");
+    }
+
+    // A fake Claude CLI is a two-line shell script that reads stdin and prints a canned
+    // envelope. Keeping it inline avoids the cross-crate `CARGO_BIN_EXE_<name>` hole:
+    // the agent-claude crate owns the real fake binary, but a CLI integration test
+    // can't name a sibling crate's bin by env var, so we write a minimal substitute here.
+    let fake_cli = tmp.path().join("fake-claude");
+    std::fs::write(
+        &fake_cli,
+        "#!/bin/sh\n/bin/cat >/dev/null\n/bin/cat <<'JSON'\n{\"result\":\"ok\",\"session_id\":\"s\",\"num_turns\":1,\"duration_ms\":10,\"total_cost_usd\":0.0,\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0},\"permission_denials\":[],\"stop_reason\":\"end_turn\"}\nJSON\n",
+    )
+    .expect("fake cli");
+    let mut perms = std::fs::metadata(&fake_cli).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_cli, perms).expect("chmod");
+
+    // The token lives outside the worktree root the CLI picks (that root is a sibling of
+    // the store, so a file under `tmp` passes invariant 10).
+    let token_path = tmp.path().join("token.txt");
+    std::fs::write(&token_path, "sk-ant-test\n").expect("token");
+
+    let mut args = args_for(
+        store_path.clone(),
+        repo.path().to_path_buf(),
+        "octo-org",
+        "project",
+        7,
+        repo.head_sha(),
+        "/bin/echo",
+        &[],
+        None,
+    );
+    args.agent_adapter = Some("claude-code".to_owned());
+    args.claude_cli_path = Some(fake_cli);
+    args.anthropic_token_path = Some(token_path);
+    args.program = None;
+    args.args.clear();
+
+    let mut out = Cursor::new(Vec::new());
+    let report = investigate_run(&args, &mut out).expect("run");
+    assert_eq!(report.terminal_state, TaskState::Reported);
+
+    let store = open_store(&store_path);
+    let tasks = store.list_tasks().expect("list");
+    assert_eq!(tasks.len(), 1);
+    let report_row = store
+        .latest_report_for_task(tasks[0].id())
+        .expect("read")
+        .expect("one report row");
+    assert_eq!(report_row.result_text, "ok");
+    assert_eq!(
+        report_row.auth_mode,
+        contributron_domain::report::AuthMode::ApiKey
+    );
 }

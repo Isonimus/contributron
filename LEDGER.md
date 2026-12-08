@@ -124,10 +124,6 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   gap rather than an omission; it closes either with that column (additive, a schema bump) or
   with a join through the `reactions` table once a rule dispatches tasks. Not urgent while
   exactly one rule can dispatch one agent (ADR-0023).
-- [deferred] Where an agent's report is persisted, and in what normalized shape. ADR-0023
-  deliberately left the report out of the `tasks` row: the shape is the adapter's business
-  and the adapter does not exist, so guessing it now would be a decision made from zero
-  implementations (ADR-0023).
 - [feature] An operator-triggered edge from `Failed` back to `Queued`. ADR-0023 gives
   `Failed` no outgoing transition on purpose, so a permanently failing task cannot inherit
   `advance_or_park`'s retry-forever behaviour. That leaves the operator with no way to
@@ -138,6 +134,24 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   elsewhere rather than degrading to an ambiguous pid comparison. The fallback shape is a
   heartbeat column, which trades a decidable answer for a timeout guess; a port supersedes
   ADR-0024 rather than patching around it (ADR-0024).
+- [audit] Verify `claude --bare`'s hermetic contract against a real CLI release:
+  `ApiKey` mode sets `HOME=<worktree>/.home-scratch` by design (the scratch sweeps with
+  the worktree, slice 0031), and the adapter trusts `--bare` not to write anything
+  derived from `ANTHROPIC_API_KEY` under `$HOME`. If a future CLI release writes
+  credentials, a refresh token, or an OAuth cache under `$HOME` even with `--bare`, a
+  secret lands inside the worktree the child is reading, breaching invariant 10. The
+  2026-12-07 adversarial review of slice 0031 flagged this as unverifiable blind.
+  Close by probing a real `claude --bare` run post-dispatch (`find
+  <worktree>/.home-scratch -type f`) and asserting the result matches the vendor's
+  stated behaviour, or by hardening the adapter to move `home_scratch` outside the
+  worktree and sweep it explicitly (ADR-0013).
+- [deferred] Real-CLI smoke script for the Claude Code adapter
+  (`scripts/claude-adapter-smoke.mjs`, wired as `smoke:claude-adapter`, gated on
+  `ANTHROPIC_API_KEY`). Named in slice 0031 but not shipped: the integration tests
+  cover every DoD scenario against a fake CLI, and a network-dependent smoke test is
+  not a stele verify script. Close by adding the one-line package.json entry and the
+  script once an operator wants a repeat way to confirm the real CLI still speaks the
+  envelope shape the adapter parses.
 - [feature] Circuit-breaker on non-transient reactor errors. `advance_or_park` was built
   for transient failures (503, rate-limit, network), so a tick that parks on a permanent
   422 or 403 re-runs the failing call every interval forever. Classify client errors and

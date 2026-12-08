@@ -11,6 +11,7 @@ authors.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+contributron-agent-claude = { path = "../agent-claude" }
 contributron-domain = { workspace = true }
 contributron-github = { workspace = true }
 contributron-poll = { workspace = true }
