@@ -40,8 +40,7 @@ fn a_parse_failure_is_failed_naming_the_parse_step() {
 
     let invocation = adapter.invocation(&task_row);
     let env = merge_env(&invocation.env, &[("FAKE_CLAUDE_MODE", "not-json")]);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -61,9 +60,16 @@ fn a_parse_failure_is_failed_naming_the_parse_step() {
 
     match dispatched.terminal_state {
         TaskState::Failed {
-            reason: FailureReason::ReportParseFailed { message, raw_preview },
+            reason:
+                FailureReason::ReportParseFailed {
+                    message,
+                    raw_preview,
+                },
         } => {
-            assert!(message.contains("JSON") || message.contains("expected"), "{message}");
+            assert!(
+                message.contains("JSON") || message.contains("expected"),
+                "{message}"
+            );
             assert!(raw_preview.contains("not json"));
         }
         other => panic!("expected ReportParseFailed, got {other:?}"),
@@ -93,8 +99,7 @@ fn a_non_zero_exit_before_the_envelope_is_failed_carrying_the_code() {
             ("FAKE_CLAUDE_EXIT_CODE", "2"),
         ],
     );
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -143,8 +148,7 @@ fn a_wall_clock_breach_still_binds_when_the_agent_is_claude() {
             ("FAKE_CLAUDE_SLEEP_MS", "5000"),
         ],
     );
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -193,8 +197,7 @@ fn an_output_cap_breach_takes_precedence_over_the_wall_clock() {
 
     let invocation = adapter.invocation(&task_row);
     let env = merge_env(&invocation.env, &[("FAKE_CLAUDE_MODE", "spam")]);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,
@@ -243,8 +246,7 @@ fn a_permission_denial_reaches_the_report_row() {
             ),
         ],
     );
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let config = DispatchConfig {
         program: &invocation.program,
         args: &invocation.args,

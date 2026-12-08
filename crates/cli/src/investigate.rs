@@ -191,15 +191,16 @@ pub fn run<W: Write>(args: &InvestigateArgs, out: &mut W) -> Result<RunReport> {
 
     let dispatched = match args.agent_adapter.as_deref() {
         None => {
-            let program = args
-                .program
-                .as_deref()
-                .ok_or_else(|| anyhow!("--agent-adapter is unset, so a program path is required"))?;
+            let program = args.program.as_deref().ok_or_else(|| {
+                anyhow!("--agent-adapter is unset, so a program path is required")
+            })?;
             dispatch(&store, &worktrees, &proc_fs, &mut task, program, &args.args)
                 .context("dispatching the task")?
         }
-        Some("claude-code") => dispatch_through_claude(args, &store, &worktrees, &proc_fs, &mut task)
-            .context("dispatching the task through the Claude Code adapter")?,
+        Some("claude-code") => {
+            dispatch_through_claude(args, &store, &worktrees, &proc_fs, &mut task)
+                .context("dispatching the task through the Claude Code adapter")?
+        }
         Some(other) => {
             return Err(anyhow!(
                 "unknown --agent-adapter `{other}`; the only supported value is `claude-code`"
@@ -281,8 +282,7 @@ fn dispatch_through_claude(
     .context("configuring the Claude Code adapter")?;
 
     let invocation = adapter.invocation(task);
-    let parser =
-        |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
+    let parser = |stdout: &[u8], id: &_, attempt| adapter.parse_envelope(stdout, id, attempt);
     let env: BTreeMap<OsString, OsString> = invocation.env.clone();
     let config = DispatchConfig {
         program: &invocation.program,
@@ -291,8 +291,7 @@ fn dispatch_through_claude(
         stdin: Some(&invocation.stdin),
         parser: Some(&parser),
     };
-    dispatch_with_config(store, worktrees, proc_fs, task, &config)
-        .map_err(anyhow::Error::from)
+    dispatch_with_config(store, worktrees, proc_fs, task, &config).map_err(anyhow::Error::from)
 }
 
 fn print_reconciliation<W: Write>(

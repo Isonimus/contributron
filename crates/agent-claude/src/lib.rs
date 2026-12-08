@@ -17,11 +17,11 @@
 //!   override an inline `--settings` passed on the argv (scenario 11).
 //!
 //! Standing invariant 10 is enforced at configure time against the credential source in
-//! each mode: a `token_path` (ApiKey) or `operator_home` (OperatorSession) whose
+//! each mode: a `token_path` (`ApiKey`) or `operator_home` (`OperatorSession`) whose
 //! canonical path lies under the worktree root is refused, because a secret a child
 //! about to run in the worktree can read is a secret the child has.
 //!
-//! The ApiKey mode's `home_scratch` directory is deliberately *not* subject to that
+//! The `ApiKey` mode's `home_scratch` directory is deliberately *not* subject to that
 //! refusal: slice 0031's design places it inside the worktree so it is swept with the
 //! worktree on release. The CLI runs under `--bare` in this mode, which the vendor
 //! documents as not writing credentials or cached tokens to `$HOME`; the adapter trusts
@@ -256,9 +256,8 @@ impl ClaudeAdapter {
                     }
                 })?;
                 let trimmed = bytes.trim().to_owned();
-                let token = AnthropicKey::new(trimmed).map_err(|_| ConfigureError::BlankToken {
-                    path: token_path,
-                })?;
+                let token = AnthropicKey::new(trimmed)
+                    .map_err(|_| ConfigureError::BlankToken { path: token_path })?;
                 ClaudeAuth::ApiKey {
                     token,
                     home_scratch,
@@ -340,7 +339,12 @@ impl ClaudeAdapter {
     /// Total, not fallible: both branches of [`ParseOutcome`] are expected shapes the
     /// dispatch records.
     #[must_use]
-    pub fn parse_envelope(&self, stdout: &[u8], task_id: &TaskId, attempt: Attempt) -> ParseOutcome {
+    pub fn parse_envelope(
+        &self,
+        stdout: &[u8],
+        task_id: &TaskId,
+        attempt: Attempt,
+    ) -> ParseOutcome {
         let text = match std::str::from_utf8(stdout) {
             Ok(text) => text,
             Err(error) => {
@@ -500,7 +504,10 @@ mod tests {
     fn anthropic_key_debug_is_redacted() {
         let key = AnthropicKey::new("sk-ant-secret-value").expect("non-blank");
         let printed = format!("{key:?}");
-        assert!(!printed.contains("secret"), "debug leaked the secret: {printed}");
+        assert!(
+            !printed.contains("secret"),
+            "debug leaked the secret: {printed}"
+        );
         assert!(printed.contains("redacted"));
     }
 
@@ -529,10 +536,7 @@ mod tests {
 
     #[test]
     fn permission_denial_name_handles_both_shapes() {
-        assert_eq!(
-            permission_denial_name(&serde_json::json!("Bash")),
-            "Bash"
-        );
+        assert_eq!(permission_denial_name(&serde_json::json!("Bash")), "Bash");
         assert_eq!(
             permission_denial_name(&serde_json::json!({"tool_name": "Write", "reason": "no cap"})),
             "Write"

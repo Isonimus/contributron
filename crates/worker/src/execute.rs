@@ -222,7 +222,11 @@ impl std::fmt::Debug for DispatchConfig<'_> {
 impl<'a> DispatchConfig<'a> {
     /// A config matching slice 0029's defaults: empty env, no stdin, no parser.
     #[must_use]
-    pub fn new(program: &'a Path, args: &'a [OsString], env: &'a BTreeMap<OsString, OsString>) -> Self {
+    pub fn new(
+        program: &'a Path,
+        args: &'a [OsString],
+        env: &'a BTreeMap<OsString, OsString>,
+    ) -> Self {
         Self {
             program,
             args,

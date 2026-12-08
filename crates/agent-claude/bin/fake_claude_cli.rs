@@ -30,8 +30,8 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
