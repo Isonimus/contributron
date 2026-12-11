@@ -152,6 +152,27 @@ open that corpus, so it skips qualified references (stele:ADR-0009).
   not a stele verify script. Close by adding the one-line package.json entry and the
   script once an operator wants a repeat way to confirm the real CLI still speaks the
   envelope shape the adapter parses.
+- [feature] Decide an approval request: the operator-driven `Pending -> Approved | Rejected
+  | Cancelled` write path via a guarded compare-and-swap and append to `approval_transitions`
+  in the same transaction. Slice 0034 ships the lifecycle in the domain and `Pending` at the
+  store, with the terminal states declared and unreachable; ADR-0033 fixed the mechanism
+  (the same shape as ADR-0026 for tasks) so this slice is write-only wiring. Close by
+  landing the slice together with the `scripts/lint-task-state-writer.mjs` extension that
+  verifies standing invariant 15 (ADR-0033).
+- [feature] Cancellation sweep on task termination. When a task moves to `Failed` or `Lost`,
+  any `Pending` approval it produced is cancelled with `cause: TaskTerminated`. ADR-0033
+  Consequence 4 defers the mechanism; the state exists so the sweep is not a schema change
+  (ADR-0033).
+- [feature] Expiry sweep for pending approvals that exceed a configurable TTL. ADR-0033
+  Consequence 5 defers the mechanism (fixed TTL vs. operator-set deadline vs. event-driven
+  invalidation is itself a measurable question); the `Expired` state exists so the sweep is
+  not a schema change (ADR-0033).
+- [feature] Concrete `Proposal` payload shape (what an agent-prepared change *is*: a
+  reference to a prepared commit on a task branch, a diff, a per-file patch set, or some
+  combination). Slice 0034 ships `Proposal` as an opaque byte representation whose hash
+  feeds the approval identity derivation, so the lifecycle could be reviewed on its own
+  terms (ADR-0033 Alternatives). Close by the first slice that writes an approval from a
+  real worker, which is the slice that decides the payload (ADR-0033).
 - [feature] Circuit-breaker on non-transient reactor errors. `advance_or_park` was built
   for transient failures (503, rate-limit, network), so a tick that parks on a permanent
   422 or 403 re-runs the failing call every interval forever. Classify client errors and

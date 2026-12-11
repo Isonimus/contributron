@@ -12,6 +12,11 @@
 //! [ADR-0008]: ../../../adr/0008-event-identity-is-a-digest-of-observed-content.md
 
 use contributron_domain::actor::{Attribution, ExecutingAgent, UserId, WorkerId};
+use contributron_domain::approval::{
+    ApprovalRehydrationError, ApprovalRequest, ApprovalRequestId, ApprovalSnapshot, ApprovalState,
+    ApprovalStateKind, BlankApprovalField, MalformedApprovalRequestId, MalformedProposalDigest,
+    Proposal, ProposalDigest, UnknownApprovalState,
+};
 use contributron_domain::digest;
 use contributron_domain::event::{CanonicalEncodingError, EventId, PullRequestObservation};
 use contributron_domain::pull_request::{
@@ -227,6 +232,37 @@ pub enum StoreError {
         /// Which attempt.
         attempt: u32,
     },
+    /// A stored approval row could not be decoded into a domain value.
+    #[error("decoding a stored approval: {0}")]
+    ApprovalDecode(#[from] StoredApprovalError),
+    /// A caller asked to persist an approval whose attribution named no agent.
+    /// Invariant 6 requires every recorded operation to name all three identities;
+    /// an approval produced by no agent cannot exist.
+    #[error("approval request has no agent id (invariant 6 requires one)")]
+    ApprovalMissingAgentId,
+    /// A caller passed an approval already in a terminal state to the Pending-only
+    /// write path. ADR-0033 Consequence 7 says a terminal state is reached only through
+    /// a guarded compare-and-swap (standing invariant 15, pending); writing a terminal
+    /// row directly would land one without a matching `approval_transitions` entry and
+    /// bypass the lifecycle. Found by the 2026-12-09 adversarial review of slice 0034,
+    /// finding 2.
+    #[error("approval request is already {state}; record_approval_request writes Pending only")]
+    ApprovalNotPending {
+        /// The non-Pending state the caller passed.
+        state: &'static str,
+    },
+    /// Idempotent read-back after an INSERT conflict returned no row. Unreachable in a
+    /// single-process deployment because nothing in this slice deletes an `approvals`
+    /// row, but surfaced as a specific variant rather than a generic SQLite error so a
+    /// future delete path (operator-cancelled approvals are a candidate) does not report
+    /// this as an opaque `QueryReturnedNoRows`.
+    #[error(
+        "concurrent delete: insert conflicted on approval {approval_id} but read-back returned no row"
+    )]
+    ApprovalConcurrentDelete {
+        /// Which approval.
+        approval_id: String,
+    },
 }
 
 impl From<contributron_domain::actor::EmptyId> for StoreError {
@@ -361,12 +397,58 @@ const REPORTS_DDL: &str = "CREATE TABLE IF NOT EXISTS reports (
     PRIMARY KEY (owner_user, task_id, attempt)
 );";
 
+/// Approval requests (slice 0034, ADR-0033). One row per task-attempt proposal, primary
+/// key `(owner_user, approval_id)`. The approval identity derives from
+/// `(task_id, attempt, proposal_digest)`, so a retry under the same attempt converges on
+/// this row and a new attempt gets a new identity even for byte-identical content.
+///
+/// Decision metadata (`decided_by`, `decided_at`, `decision_reason`, `cancellation_cause`)
+/// is nullable because `Pending` carries none; the decode refuses any combination that is
+/// not shape-correct for the stored `state`, so "a terminal row names its decision" is
+/// structural rather than conventional. `proposal_bytes` is the opaque payload the agent
+/// prepared; `proposal_digest` is its content hash, redundant on disk but kept so a
+/// future slice can look an approval up by digest without rehashing every row.
+const APPROVALS_DDL: &str = "CREATE TABLE IF NOT EXISTS approvals (
+    owner_user          TEXT    NOT NULL,
+    approval_id         TEXT    NOT NULL,
+    task_id             TEXT    NOT NULL,
+    attempt             INTEGER NOT NULL,
+    proposal_bytes      BLOB    NOT NULL,
+    proposal_digest     TEXT    NOT NULL,
+    state               TEXT    NOT NULL,
+    created_at          TEXT    NOT NULL,
+    decided_at          TEXT,
+    decided_by          TEXT,
+    decision_reason     TEXT,
+    cancellation_cause  TEXT,
+    worker              TEXT    NOT NULL,
+    agent_id            TEXT    NOT NULL,
+    PRIMARY KEY (owner_user, approval_id)
+);";
+
+/// The append-only record of how an approval reached its current state (slice 0034).
+/// Mirrors `task_transitions`: current state in the `approvals` row, the transitions here.
+/// The key includes the destination state, which within one approval is unique (every
+/// terminal state is reachable at most once), so a double insert is a loud conflict.
+///
+/// No row is written when a `Pending` approval is inserted, because `Pending` is the
+/// initial state and there is no "from". The table lands at `user_version = 6` so the
+/// slice that applies a decision does not have to bump the schema again.
+const APPROVAL_TRANSITIONS_DDL: &str = "CREATE TABLE IF NOT EXISTS approval_transitions (
+    owner_user   TEXT NOT NULL,
+    approval_id  TEXT NOT NULL,
+    from_state   TEXT NOT NULL,
+    to_state     TEXT NOT NULL,
+    occurred_at  TEXT NOT NULL,
+    PRIMARY KEY (owner_user, approval_id, to_state)
+);";
+
 /// The schema version recorded in `PRAGMA user_version`. Bumped only when the on-disk shape
 /// of a row or the identity encoding changes in a way that an older build would read as
 /// corrupt. Opening a file whose version does not match is an error, not a silent attempt
 /// at best-effort reading: ADR-0008 already notes that an encoding change invalidates every
 /// stored identity, so the correct response is to refuse and let the operator decide.
-const SCHEMA_USER_VERSION: i32 = 5;
+const SCHEMA_USER_VERSION: i32 = 6;
 
 impl EventStore {
     /// Opens a store at `path`, creating the schema if it does not exist, scoped to `owner`.
@@ -410,36 +492,55 @@ impl EventStore {
                      {TASKS_DDL}
                      {TASK_TRANSITIONS_DDL}
                      {REPORTS_DDL}
+                     {APPROVALS_DDL}
+                     {APPROVAL_TRANSITIONS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
             2 => {
                 // Slice 0019 added `reactions`, slice 0025 the two task tables, slice 0031
-                // `reports`. A v2 file predates all of them, so it gains all four in one step;
-                // every arm here is additive and leaves existing rows untouched.
+                // `reports`, slice 0034 the two approval tables. A v2 file predates all of
+                // them, so it gains all six in one step; every arm here is additive and
+                // leaves existing rows untouched.
                 connection.execute_batch(&format!(
                     "{REACTIONS_DDL}
                      {TASKS_DDL}
                      {TASK_TRANSITIONS_DDL}
                      {REPORTS_DDL}
+                     {APPROVALS_DDL}
+                     {APPROVAL_TRANSITIONS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
             3 => {
-                // Slice 0025 added the task tables; slice 0031 added `reports`. Migration from
-                // v3 is additive and leaves `events` and `reactions` rows untouched.
+                // Slice 0025 added the task tables; slice 0031 added `reports`; slice 0034
+                // added the approval tables. Migration from v3 is additive and leaves
+                // `events` and `reactions` rows untouched.
                 connection.execute_batch(&format!(
                     "{TASKS_DDL}
                      {TASK_TRANSITIONS_DDL}
                      {REPORTS_DDL}
+                     {APPROVALS_DDL}
+                     {APPROVAL_TRANSITIONS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
             4 => {
-                // Slice 0031 added `reports`; migration from v4 is additive and leaves
-                // `events`, `reactions` and the two task tables untouched.
+                // Slice 0031 added `reports`; slice 0034 added the approval tables.
+                // Migration from v4 is additive and leaves earlier rows untouched.
                 connection.execute_batch(&format!(
                     "{REPORTS_DDL}
+                     {APPROVALS_DDL}
+                     {APPROVAL_TRANSITIONS_DDL}
+                     PRAGMA user_version = {SCHEMA_USER_VERSION};",
+                ))?;
+            }
+            5 => {
+                // Slice 0034 added the approval tables; migration from v5 is additive and
+                // leaves every earlier table untouched.
+                connection.execute_batch(&format!(
+                    "{APPROVALS_DDL}
+                     {APPROVAL_TRANSITIONS_DDL}
                      PRAGMA user_version = {SCHEMA_USER_VERSION};",
                 ))?;
             }
@@ -1230,6 +1331,144 @@ impl EventStore {
         Ok(Some((decode_task(task_cols)?, decode_report(report_cols)?)))
     }
 
+    /// Writes a pending approval row (slice 0034, ADR-0033).
+    ///
+    /// Idempotent by content: a second call for the same `(owner_user, approval_id)`
+    /// returns the stored row rather than inserting a duplicate, and the first write's
+    /// `created_at` is preserved. The approval identity derives from the task id, the
+    /// attempt and the proposal's content hash, so two writes that agree on all three
+    /// agree on the identity and the second finds this row.
+    ///
+    /// Owner scoping runs first (invariant 7): a row whose attribution names an owner
+    /// other than this store's owner is refused with [`StoreError::OwnerMismatch`], and
+    /// the attribution must name an agent (invariant 6).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on an owner mismatch, a missing agent id, or a SQLite error
+    /// other than a primary-key conflict (which is mapped to a read-back of the stored
+    /// row).
+    pub fn record_approval_request(
+        &self,
+        approval: &ApprovalRequest,
+    ) -> Result<ApprovalRequest, StoreError> {
+        if approval.attribution().user.as_str() != self.owner.as_str() {
+            return Err(StoreError::OwnerMismatch {
+                expected: self.owner.as_str().to_owned(),
+                actual: approval.attribution().user.as_str().to_owned(),
+            });
+        }
+        if approval.state().kind() != ApprovalStateKind::Pending {
+            return Err(StoreError::ApprovalNotPending {
+                state: approval.state().kind().as_str(),
+            });
+        }
+        let agent_id = match &approval.attribution().agent {
+            ExecutingAgent::Agent { id } => id.as_str().to_owned(),
+            ExecutingAgent::NoAgent => return Err(StoreError::ApprovalMissingAgentId),
+        };
+
+        let columns = approval_columns(approval);
+        let result = self.connection.execute(
+            "INSERT INTO approvals (
+                owner_user, approval_id, task_id, attempt, proposal_bytes, proposal_digest,
+                state, created_at, decided_at, decided_by, decision_reason,
+                cancellation_cause, worker, agent_id
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+             )",
+            params![
+                self.owner.as_str(),
+                approval.id().as_str(),
+                approval.task_id().as_str(),
+                i64::from(approval.attempt().get()),
+                columns.proposal_bytes,
+                columns.proposal_digest,
+                columns.state,
+                approval.created_at(),
+                columns.decided_at,
+                columns.decided_by,
+                columns.decision_reason,
+                columns.cancellation_cause,
+                approval.attribution().worker.as_str(),
+                agent_id,
+            ],
+        );
+
+        match result {
+            Ok(_) => Ok(approval.clone()),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == SQLITE_CONSTRAINT_PRIMARYKEY =>
+            {
+                // A row for this identity is already there. Read it back so the caller
+                // sees exactly what the store holds, including the original `created_at`.
+                // Scenario 2's "the first write's created_at is preserved" turns on this.
+                let existing = self.read_approval_by_id(approval.id())?;
+                existing.ok_or_else(|| StoreError::ApprovalConcurrentDelete {
+                    approval_id: approval.id().as_str().to_owned(),
+                })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Reads back the approval with `approval_id` under this store's owner, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a stored row whose columns the current
+    /// build cannot decode.
+    fn read_approval_by_id(
+        &self,
+        approval_id: &ApprovalRequestId,
+    ) -> Result<Option<ApprovalRequest>, StoreError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS}
+               FROM approvals
+              WHERE owner_user = ?1 AND approval_id = ?2",
+        ))?;
+        let row = statement
+            .query_row(
+                params![self.owner.as_str(), approval_id.as_str()],
+                extract_approval_columns,
+            )
+            .optional()?;
+        row.map(|cols| decode_approval(cols, &self.owner))
+            .transpose()
+    }
+
+    /// The most recent approval for a task, by attempt, under this store's owner.
+    ///
+    /// Owner-scoped (invariant 7): a different owner's approval for the same task id is
+    /// not returned. Ordered by `attempt DESC` with `created_at DESC` as a defense-in-depth
+    /// tiebreaker (one approval per attempt by id construction, so a tie is unreachable
+    /// through the public API).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on a SQLite error or a stored row the current code cannot
+    /// decode.
+    pub fn latest_approval_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<ApprovalRequest>, StoreError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS}
+               FROM approvals
+              WHERE owner_user = ?1 AND task_id = ?2
+              ORDER BY attempt DESC, created_at DESC
+              LIMIT 1",
+        ))?;
+        let row = statement
+            .query_row(
+                params![self.owner.as_str(), task_id.as_str()],
+                extract_approval_columns,
+            )
+            .optional()?;
+        row.map(|cols| decode_approval(cols, &self.owner))
+            .transpose()
+    }
+
     /// The recorded transitions of one task, in the order they were applied.
     ///
     /// Ordered by insertion rather than by `occurred_at`, because two transitions can share a
@@ -1831,6 +2070,328 @@ fn decode_task_state(
                 TaskStateKind::Queued => TaskState::Queued,
                 TaskStateKind::Reported => TaskState::Reported,
                 _ => TaskState::Lost,
+            })
+        }
+    }
+}
+
+/// The columns an approvals row stores and decodes from, named once so the two query
+/// sites cannot drift from the extractor.
+const APPROVAL_COLUMNS: &str = "approval_id, task_id, attempt, proposal_bytes, proposal_digest, \
+    state, created_at, decided_at, decided_by, decision_reason, cancellation_cause, worker, \
+    agent_id";
+
+/// A stored approvals row that no domain value can be built from.
+///
+/// Every variant is a loud refusal rather than a best-effort reading, same shape as
+/// [`StoredTaskError`]. An approval whose identity, state or shape cannot be decoded is
+/// one that must not be acted on; an operator reading an approval list needs the truth,
+/// not a default.
+#[derive(Debug, thiserror::Error)]
+pub enum StoredApprovalError {
+    /// The `approval_id` column was not a well-formed identity.
+    #[error(transparent)]
+    Id(#[from] MalformedApprovalRequestId),
+    /// The `task_id` column was not a well-formed identity.
+    #[error(transparent)]
+    TaskId(#[from] MalformedTaskId),
+    /// The `attempt` column was zero.
+    #[error(transparent)]
+    Attempt(#[from] ZeroAttempt),
+    /// The `state` column held an unknown value.
+    #[error(transparent)]
+    State(#[from] UnknownApprovalState),
+    /// The `proposal_digest` column was not a well-formed digest.
+    #[error(transparent)]
+    Digest(#[from] MalformedProposalDigest),
+    /// The `proposal_bytes` column was empty, which the domain refuses.
+    #[error(transparent)]
+    Blank(#[from] BlankApprovalField),
+    /// The row disagreed with itself at the identity or digest level.
+    #[error(transparent)]
+    Rehydrate(#[from] ApprovalRehydrationError),
+    /// The combination of state and decision columns is one no approval can hold: a
+    /// `pending` row carrying `decided_at`, a terminal row missing it, a `rejected` row
+    /// with no reason, a `cancelled` row with no cause.
+    #[error("a stored {state} approval row {problem}")]
+    Shape {
+        /// The row's state.
+        state: &'static str,
+        /// What was wrong with it.
+        problem: &'static str,
+    },
+    /// The stored `cancellation_cause` column held an unknown value.
+    #[error("unknown cancellation cause in stored row: {value:?}")]
+    UnknownCancellationCause {
+        /// The unrecognised column value.
+        value: String,
+    },
+    /// The row's attempt counter was outside the representable range.
+    #[error("stored approval row has an attempt counter outside the representable range")]
+    AttemptRange,
+    /// A column that must be non-empty was blank in the row.
+    #[error("stored approval row has an empty {field:?} column")]
+    Empty {
+        /// The column that was unexpectedly empty.
+        field: &'static str,
+    },
+}
+
+/// The state-dependent columns of an approvals row.
+struct ApprovalColumns {
+    proposal_bytes: Vec<u8>,
+    proposal_digest: String,
+    state: &'static str,
+    decided_at: Option<String>,
+    decided_by: Option<String>,
+    decision_reason: Option<String>,
+    cancellation_cause: Option<String>,
+}
+
+fn approval_columns(approval: &ApprovalRequest) -> ApprovalColumns {
+    let (decided_at, decided_by, decision_reason, cancellation_cause) = match approval.state() {
+        ApprovalState::Pending => (None, None, None, None),
+        ApprovalState::Approved {
+            operator,
+            decided_at,
+        } => (
+            Some(decided_at.clone()),
+            Some(operator.as_str().to_owned()),
+            None,
+            None,
+        ),
+        ApprovalState::Rejected {
+            operator,
+            decided_at,
+            reason,
+        } => (
+            Some(decided_at.clone()),
+            Some(operator.as_str().to_owned()),
+            Some(reason.clone()),
+            None,
+        ),
+        ApprovalState::Expired { decided_at } => (Some(decided_at.clone()), None, None, None),
+        ApprovalState::Cancelled { decided_at, cause } => (
+            Some(decided_at.clone()),
+            None,
+            None,
+            Some(cancellation_cause_str(*cause).to_owned()),
+        ),
+    };
+    ApprovalColumns {
+        proposal_bytes: approval.proposal().bytes().to_vec(),
+        proposal_digest: approval.proposal_digest().as_str().to_owned(),
+        state: approval.state().kind().as_str(),
+        decided_at,
+        decided_by,
+        decision_reason,
+        cancellation_cause,
+    }
+}
+
+fn cancellation_cause_str(cause: contributron_domain::approval::CancellationCause) -> &'static str {
+    use contributron_domain::approval::CancellationCause as C;
+    match cause {
+        C::TaskTerminated => "task-terminated",
+        C::OperatorCancelled => "operator-cancelled",
+    }
+}
+
+fn parse_cancellation_cause(
+    value: &str,
+) -> Result<contributron_domain::approval::CancellationCause, StoredApprovalError> {
+    use contributron_domain::approval::CancellationCause as C;
+    match value {
+        "task-terminated" => Ok(C::TaskTerminated),
+        "operator-cancelled" => Ok(C::OperatorCancelled),
+        other => Err(StoredApprovalError::UnknownCancellationCause {
+            value: other.to_owned(),
+        }),
+    }
+}
+
+/// The thirteen columns one `approvals` row decodes from, in the order
+/// [`APPROVAL_COLUMNS`] lists.
+struct StoredApprovalColumns {
+    approval_id: String,
+    task_id: String,
+    attempt: i64,
+    proposal_bytes: Vec<u8>,
+    proposal_digest: String,
+    state: String,
+    created_at: String,
+    decided_at: Option<String>,
+    decided_by: Option<String>,
+    decision_reason: Option<String>,
+    cancellation_cause: Option<String>,
+    worker: String,
+    agent_id: String,
+}
+
+fn extract_approval_columns(row: &Row<'_>) -> rusqlite::Result<StoredApprovalColumns> {
+    Ok(StoredApprovalColumns {
+        approval_id: row.get(0)?,
+        task_id: row.get(1)?,
+        attempt: row.get(2)?,
+        proposal_bytes: row.get(3)?,
+        proposal_digest: row.get(4)?,
+        state: row.get(5)?,
+        created_at: row.get(6)?,
+        decided_at: row.get(7)?,
+        decided_by: row.get(8)?,
+        decision_reason: row.get(9)?,
+        cancellation_cause: row.get(10)?,
+        worker: row.get(11)?,
+        agent_id: row.get(12)?,
+    })
+}
+
+fn decode_approval(
+    columns: StoredApprovalColumns,
+    owner: &UserId,
+) -> Result<ApprovalRequest, StoreError> {
+    let id =
+        ApprovalRequestId::from_stored(columns.approval_id).map_err(StoredApprovalError::from)?;
+    let task_id = TaskId::from_stored(columns.task_id).map_err(StoredApprovalError::TaskId)?;
+    let attempt_u =
+        u32::try_from(columns.attempt).map_err(|_| StoredApprovalError::AttemptRange)?;
+    let attempt = Attempt::from_stored(attempt_u).map_err(StoredApprovalError::from)?;
+    let proposal = Proposal::new(columns.proposal_bytes).map_err(StoredApprovalError::from)?;
+    let proposal_digest =
+        ProposalDigest::from_stored(columns.proposal_digest).map_err(StoredApprovalError::from)?;
+    let state_kind = ApprovalStateKind::parse(&columns.state).map_err(StoredApprovalError::from)?;
+    let state = decode_approval_state(
+        state_kind,
+        columns.decided_at,
+        columns.decided_by,
+        columns.decision_reason,
+        columns.cancellation_cause,
+    )?;
+    if columns.worker.trim().is_empty() {
+        return Err(StoredApprovalError::Empty { field: "worker" }.into());
+    }
+    if columns.agent_id.trim().is_empty() {
+        return Err(StoredApprovalError::Empty { field: "agent_id" }.into());
+    }
+    let snapshot = ApprovalSnapshot {
+        id,
+        task_id,
+        attempt,
+        proposal,
+        proposal_digest,
+        state,
+        created_at: columns.created_at,
+        attribution: Attribution {
+            user: owner.clone(),
+            worker: WorkerId::new(columns.worker)?,
+            agent: ExecutingAgent::Agent {
+                id: contributron_domain::actor::AgentId::new(columns.agent_id)?,
+            },
+        },
+    };
+    Ok(ApprovalRequest::rehydrate(snapshot).map_err(StoredApprovalError::from)?)
+}
+
+fn decode_approval_state(
+    kind: ApprovalStateKind,
+    decided_at: Option<String>,
+    decided_by: Option<String>,
+    decision_reason: Option<String>,
+    cancellation_cause: Option<String>,
+) -> Result<ApprovalState, StoreError> {
+    match kind {
+        ApprovalStateKind::Pending => {
+            if decided_at.is_some()
+                || decided_by.is_some()
+                || decision_reason.is_some()
+                || cancellation_cause.is_some()
+            {
+                return Err(StoredApprovalError::Shape {
+                    state: "pending",
+                    problem: "carries decision metadata",
+                }
+                .into());
+            }
+            Ok(ApprovalState::Pending)
+        }
+        ApprovalStateKind::Approved => {
+            let (Some(decided_at), Some(by)) = (decided_at, decided_by) else {
+                return Err(StoredApprovalError::Shape {
+                    state: "approved",
+                    problem: "is missing its operator or decided_at",
+                }
+                .into());
+            };
+            if decision_reason.is_some() || cancellation_cause.is_some() {
+                return Err(StoredApprovalError::Shape {
+                    state: "approved",
+                    problem: "carries a reason or cancellation cause",
+                }
+                .into());
+            }
+            Ok(ApprovalState::Approved {
+                operator: UserId::new(by)?,
+                decided_at,
+            })
+        }
+        ApprovalStateKind::Rejected => {
+            let (Some(decided_at), Some(by), Some(reason)) =
+                (decided_at, decided_by, decision_reason)
+            else {
+                return Err(StoredApprovalError::Shape {
+                    state: "rejected",
+                    problem: "is missing its operator, decided_at or reason",
+                }
+                .into());
+            };
+            if cancellation_cause.is_some() {
+                return Err(StoredApprovalError::Shape {
+                    state: "rejected",
+                    problem: "carries a cancellation cause",
+                }
+                .into());
+            }
+            Ok(ApprovalState::Rejected {
+                operator: UserId::new(by)?,
+                decided_at,
+                reason,
+            })
+        }
+        ApprovalStateKind::Expired => {
+            let Some(decided_at) = decided_at else {
+                return Err(StoredApprovalError::Shape {
+                    state: "expired",
+                    problem: "is missing its decided_at",
+                }
+                .into());
+            };
+            if decided_by.is_some() || decision_reason.is_some() || cancellation_cause.is_some() {
+                return Err(StoredApprovalError::Shape {
+                    state: "expired",
+                    problem: "carries an operator, reason or cancellation cause",
+                }
+                .into());
+            }
+            Ok(ApprovalState::Expired { decided_at })
+        }
+        ApprovalStateKind::Cancelled => {
+            let (Some(decided_at), Some(cause)) = (decided_at, cancellation_cause) else {
+                return Err(StoredApprovalError::Shape {
+                    state: "cancelled",
+                    problem: "is missing its decided_at or cause",
+                }
+                .into());
+            };
+            if decided_by.is_some() || decision_reason.is_some() {
+                return Err(StoredApprovalError::Shape {
+                    state: "cancelled",
+                    problem: "carries an operator or reason",
+                }
+                .into());
+            }
+            Ok(ApprovalState::Cancelled {
+                decided_at,
+                cause: parse_cancellation_cause(&cause)?,
             })
         }
     }

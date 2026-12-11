@@ -6,6 +6,7 @@
 //! adapter's normalization, and the adapter depends on this crate rather than the reverse.
 
 pub mod actor;
+pub mod approval;
 pub mod digest;
 pub mod event;
 pub mod pull_request;

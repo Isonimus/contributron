@@ -529,7 +529,7 @@ fn opening_a_v3_file_migrates_to_v4_without_touching_events_or_reactions() {
             r.get(0)
         })
         .expect("version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for table in ["events", "reactions"] {
         let n: i64 = c
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))

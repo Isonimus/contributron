@@ -268,7 +268,7 @@ fn opening_a_v2_file_migrates_to_the_current_version_without_touching_events() {
             r.get(0)
         })
         .expect("version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let n: i64 = c
         .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
         .expect("count");
@@ -281,13 +281,13 @@ fn opening_a_future_version_file_refuses_rather_than_best_effort_reading() {
     let path = tmp.path().join("events.sqlite3");
     {
         let c = Connection::open(&path).expect("open raw");
-        // A hypothetical v6 file: the current build only knows how to migrate up to v5.
-        c.execute_batch("PRAGMA user_version = 6;").expect("v6");
+        // A hypothetical v7 file: the current build only knows how to migrate up to v6.
+        c.execute_batch("PRAGMA user_version = 7;").expect("v7");
     }
     match EventStore::open(&path, user("owner")) {
         Err(StoreError::SchemaVersionMismatch { expected, found }) => {
-            assert_eq!(expected, 5);
-            assert_eq!(found, 6);
+            assert_eq!(expected, 6);
+            assert_eq!(found, 7);
         }
         other => panic!("expected SchemaVersionMismatch, got {other:?}"),
     }
