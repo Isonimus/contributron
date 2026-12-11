@@ -26,8 +26,24 @@ Steps:
    date: <today, YYYY-MM-DD>
    supersedes: []
    superseded_by: []
+   governs:
+     - <glob of a file this decision governs>
    ---
    ```
+
+   `governs:` is optional and names the files the decision governs (stele:ADR-0030). An edit
+   to a matching file is told to read the decision first, which is the point: a decision
+   nobody opens at the moment of change is obeyed only by whoever remembers it. Leave it
+   out, or write `governs: []`, for a decision that governs no file.
+
+   - Each entry is a glob relative to the repo root, matched by Node's `path.matchesGlob`:
+     `*` stays inside one directory, `**` crosses any number of them.
+   - One glob per line. No braces or commas: write `src/a/**` and `src/b/**` as two entries.
+   - Every glob must match a tracked file. The pre-commit hook fails the commit on one that
+     matches nothing, since a dead glob delivers the decision to no edit and says nothing.
+   - To draft the list, stage the files that implement the decision and run
+     `node scripts/seed-governs.mjs --staged`, then widen each path to a glob or trim it. A
+     list nobody edits governs only what this commit touched, never a file written later.
 
 4. Body sections: `## Context` (the forces and the observed problem — cite data, not
    estimates), `## Decision`, `## Consequences`.
@@ -38,7 +54,7 @@ Steps:
    status/supersession fields may change.
 6. If the decision defers something, record it as one line in `LEDGER.md` citing this ADR.
    Do not track it anywhere else.
-7. Regenerate the index (`npm run index`) and run the linter (`npm run lint`) — both must
-   be green before you are done.
+7. Regenerate the index (`node scripts/build-index.mjs`) and run the linter
+   (`node scripts/lint-docs.mjs`); both must be green before you are done.
 
 Title argument: $ARGUMENTS
