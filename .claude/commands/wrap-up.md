@@ -64,7 +64,12 @@ get recorded until they have gone stale (stele:ADR-0003).
      regenerating it is a release step, and an edit here fails that repo's own `--check`.
    - **Did this make a decision later work must obey?** If so, write it with `/adr` now,
      while the reasoning is fresh. An unrecorded decision is re-litigated later from
-     nobody's memory.
+     nobody's memory. If a new record is staged and this repo has
+     `scripts/seed-governs.mjs`, run `node scripts/seed-governs.mjs --staged` and propose
+     its output as the record's `governs:` list: the files committed with a decision are
+     the files it governs (stele:ADR-0030). Show the operator what it omitted, then widen
+     each path to a glob or trim it before the commit, since a list nobody edits governs
+     only what this commit touched, never a consumer written later.
    - **Did this defer something** — a follow-up, a known-but-unfixed bug, a TODO? If so,
      add one line to `LEDGER.md` citing the relevant ADR. The ledger is the only place
      deferrals live; a TODO in code or a note in your head is not tracked.
