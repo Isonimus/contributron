@@ -65,7 +65,7 @@ tempfile = "3"
 # facility here is sending `-pgid` to kill. `unsafe_code` is forbidden in this workspace, so
 # a direct libc call is not an option; nix provides a safe wrapper. Only the `signal`
 # feature is enabled.
-nix = { version = "0.30", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
 tokio = { version = "1", features = [
   "macros",
   "rt-multi-thread",
