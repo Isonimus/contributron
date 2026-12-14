@@ -37,7 +37,7 @@ clap = { version = "4", features = ["derive"] }
 # Default features compile two crypto backends: ring for TLS and aws-lc (a C library)
 # for the JWT signing a GitHub App needs. No App credential exists yet, so that half is
 # weight without a user; it returns with the credential item in LEDGER.md.
-octocrab = { version = "0.54", default-features = false, features = [
+octocrab = { version = "0.55", default-features = false, features = [
   "default-client",
   "follow-redirect",
   "retry",
