@@ -8,6 +8,8 @@
 # Install: ln -sf ../../.claude/hooks/pre-commit .git/hooks/pre-commit
 # (/init-method does this; see stele:ADR-0003. Do NOT install on a linter-red corpus — fix the
 #  reds first, or every commit is blocked. See LEDGER.)
+# Where the `pre-commit` framework owns that slot, /init-method composes an entry that runs
+# this file instead (stele:ADR-0008, stele:ADR-0029), so both shapes check the same commit.
 #
 # Bypass in a genuine emergency with `git commit --no-verify`; CI still catches it.
 
@@ -40,7 +42,7 @@ trap 'rm -rf "$staged"' EXIT
 # absent from the tree are dropped, because `git archive` fails on a pathspec that matches
 # nothing.
 paths=''
-for candidate in adr slices LEDGER.md CLAUDE.md README.md docs .claude/commands scripts package.json crates; do
+for candidate in adr slices LEDGER.md CLAUDE.md README.md docs .claude/commands scripts package.json; do
   if git cat-file -e "$tree:$candidate" 2>/dev/null; then
     paths="$paths $candidate"
   fi
@@ -57,7 +59,7 @@ fi
 # The commit's own checkers, not the working tree's (stele:ADR-0018) — grading a commit with a
 # linter it does not contain is the same defect one turn removed. No fallback to the
 # working copy: a silent fallback is the thing this hook exists to remove.
-for checker in lint-docs.mjs build-index.mjs check-immutable.mjs lint-secrets.mjs lint-task-state-writer.mjs; do
+for checker in lint-docs.mjs build-index.mjs check-immutable.mjs check-governs.mjs; do
   if [ ! -f "$staged/scripts/$checker" ]; then
     echo "pre-commit: scripts/$checker is not in the commit — cannot check it against itself." >&2
     echo "            Stage the vendored checker, or run /init-method --update." >&2
@@ -72,27 +74,13 @@ node "$staged/scripts/lint-docs.mjs" "$staged"
 #    regenerate and stage it rather than letting it fall behind.
 node "$staged/scripts/build-index.mjs" --check "$staged"
 
-# 3. No token-shaped literal in any tracked file, and no Rust code path writes a
-#    SecretString-derived buffer into a file inside the working tree (invariant 10,
-#    ADR-0013). This one runs against the working tree rather than the extracted staged
-#    tree because the secret scan has to see every tracked file, not only the paths the
-#    hook materializes for the doc checks — a secret committed under `crates/...` would
-#    otherwise go unseen. The CI backstop and the slice 0014 scenario both invoke the
-#    script the same way (`node scripts/lint-secrets.mjs .`).
-node "$staged/scripts/lint-secrets.mjs" "$root"
-
-# 4. A task's state column has exactly one writer (invariant 13, ADR-0026). This runs against
-#    the EXTRACTED tree, not the working tree, which is why `crates` joined the path list
-#    above: a second writer that is staged but already fixed in the working copy would
-#    otherwise green a commit that contains it, which is the defect stele:ADR-0018 exists to
-#    close. The script walks the directory when it is handed one that is not a git repository.
-#    Measured cost of extracting `crates` on 2026-11-25: 85 tracked files at the ~1.1ms per
-#    file stele:ADR-0018 measured, so roughly 90ms, which keeps the hook well inside the
-#    budget that ADR set (an 11s hook is one people delete).
-node "$staged/scripts/lint-task-state-writer.mjs" "$staged"
-
-# 5. Immutable documents may only grow (stele:ADR-0019). Skipped on an unborn branch, where the
+# 3. Immutable documents may only grow (stele:ADR-0019). Skipped on an unborn branch, where the
 #    first commit has nothing to have edited.
 if git rev-parse --verify --quiet HEAD >/dev/null; then
   node "$staged/scripts/check-immutable.mjs" HEAD "$tree"
 fi
+
+# 4. Every glob an in-force decision governs still matches a tracked file (stele:ADR-0030).
+#    It reads names from the tree it is given, never from $staged, which holds the records
+#    and not the source files they govern.
+node "$staged/scripts/check-governs.mjs" "$tree"

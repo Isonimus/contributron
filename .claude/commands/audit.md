@@ -19,7 +19,13 @@ build tolerates, so the operator can decide what to promote or clean up.
    it cites still exists (rule 8 covers this) and the deferral is genuinely still open. A
    closed item that was never deleted is the dual-write failure this method exists to fix.
 
-5. Summarise: error count, warning count, index freshness, and any ledger items that look
-   resolved-but-undeleted. Recommend concrete next actions; do not fix silently.
+5. `node scripts/lint-docs.mjs --ungoverned`: list the in-force decisions with no
+   `governs:` field, if this repo's linter has the flag. Each is a decision no edit is ever
+   handed, so it is a gap, never a failure (stele:ADR-0030). For each, propose a list with
+   `node scripts/seed-governs.mjs <record>` and let the operator trim it, or record
+   `governs: []` for a decision that governs no file, which takes it off this report.
+
+6. Summarise: error count, warning count, index freshness, ungoverned decisions, and any
+   ledger items that look resolved-but-undeleted. Recommend concrete next actions; do not fix silently.
 
 Repo root argument (default: current repo): $ARGUMENTS
